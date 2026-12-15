@@ -1871,6 +1871,24 @@ _DOM_IMG_JS = """() => {
 }"""
 
 
+_LAST_GEN_DIAG: dict[str, dict[str, Any]] = {}   # آخرین تایم‌اوت هر اکانت → در /debug/info (و پیوی ادمین ربات)
+
+_IMG_PROBE_JS = """() => [...document.querySelectorAll('img')]
+  .filter(i => i.naturalWidth >= 150)
+  .slice(-8).map(i => (i.currentSrc || i.src || '').slice(0, 110))"""
+
+
+async def _dom_img_probe(page: Page) -> list[str]:
+    """نمونهٔ آدرس عکس‌های بزرگِ صفحه (برای عیب‌یابی regexها)."""
+    out: list[str] = []
+    for fr in list(page.frames):
+        try:
+            out.extend(await asyncio.wait_for(fr.evaluate(_IMG_PROBE_JS), timeout=3) or [])
+        except Exception:  # noqa: BLE001
+            continue
+    return out[-8:]
+
+
 async def _dom_image_urls(page: Page) -> list[str]:
     """همهٔ آدرس عکس‌های Flow که الان در DOM (همهٔ فریم‌ها) هستند، بدون تکرار و به ترتیب DOM."""
     raws: list[str] = []
@@ -1936,8 +1954,10 @@ class _GenTracker:
         self.fut: "asyncio.Future[tuple[str, Any]]" = loop.create_future()
         self._settle: Optional[asyncio.TimerHandle] = None
         self.wall_t0 = time.time()
+        self.submit_t0 = self.wall_t0           # قبل از submit دوباره ست می‌شود
         self.loose = False                     # ids از iFxMud (نه Z9cAtf) آمده‌اند → همیشه با settle ببند
         self.agent_seen = False
+        self.req_seen: list[str] = []          # مسیر درخواست‌های xhr/fetch بعد از submit (عیب‌یابی)
         self.dom_baseline: set[str] = set()
         self.dom_urls: list[str] = []
         self._dom_task: Optional["asyncio.Task[None]"] = None
@@ -1994,17 +2014,19 @@ class _GenTracker:
             return self._finish("err", _QuotaError("HTTP 429 from Flow agent"))
         if resp.status in (401, 403):
             return self._finish("err", _AuthError(f"Flow session rejected (HTTP {resp.status})"))
-        found = list(dict.fromkeys(_LH3_IMG_RE.findall(_unescape_flow_json(text))))
+        _txt = _unescape_flow_json(text)
+        found = list(dict.fromkeys(_LH3_IMG_RE.findall(_txt) + _FLOW_IMG_RE.findall(_txt)))
         if found and not self.ids:
             self._dom_add(found, "flowCreationAgent")
 
     def _is_mine(self, item: list) -> bool:
-        if self.prompt_norm not in " ".join(" ".join(t.split()) for t in _walk_strings(item)):
-            return False
         ts = _item_ts(item)
-        if ts is not None:
-            return ts >= self.wall_t0 - 60
-        return _item_status(item) == 2          # زمان نامعلوم: فقط «در حال ساخت» قطعاً تازه است
+        if self.prompt_norm in " ".join(" ".join(t.split()) for t in _walk_strings(item)):
+            if ts is not None:
+                return ts >= self.wall_t0 - 60
+            return _item_status(item) == 2      # زمان نامعلوم: فقط «در حال ساخت» قطعاً تازه است
+        # ایجنت چت پرامپت را بازنویسی می‌کند → متن ما در آیتم نیست. فقط با زمانِ ساخت (بعد از submit) تطبیق بده.
+        return ts is not None and ts >= self.submit_t0 - 5
 
     def close(self) -> None:
         if self._dom_task is not None:
@@ -2045,14 +2067,22 @@ class _GenTracker:
     def on_response(self, resp: PlaywrightResponse) -> None:
         try:
             req = resp.request
+            if req.resource_type in ("xhr", "fetch") and len(self.req_seen) < 40:
+                _sp = urllib.parse.urlsplit(resp.url)
+                _tag = f"{req.method} {_sp.netloc}{_sp.path}"[:90]
+                _rp = urllib.parse.parse_qs(_sp.query).get("rpcids")
+                if _rp:
+                    _tag += f" [{','.join(_rp)}]"
+                if _tag not in self.req_seen:
+                    self.req_seen.append(_tag)
+            if AGENT_URL_FRAG in resp.url:          # webchannel: بدون BATCH_PATH و نتیجه معمولاً با GET می‌آید
+                self.agent_seen = True
+                self.loop.create_task(self._on_agent(resp))
+                return
             if req.method != "POST" or BATCH_PATH not in resp.url:
                 return
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(resp.url).query)
             rpc = ",".join(qs.get("rpcids", [])).split(",")
-            if AGENT_URL_FRAG in resp.url:
-                self.agent_seen = True
-                self.loop.create_task(self._on_agent(resp))
-                return
             if SUBMIT_RPC_ID in rpc and not self.ids:
                 if MATCH_PROMPT_IN_RPC and not _payload_has_prompt(req.post_data, self.prompt_norm):
                     return
@@ -2236,6 +2266,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     trk: Optional[tuple[str, Any]] = None
     try:
         tracker.start_dom_watch(page, set(await _dom_image_urls(page)))
+        tracker.submit_t0 = time.time()
         await _submit_prompt(page, prompt, acct.id)
         done, _pending = await asyncio.wait(
             {fut, tracker.fut}, timeout=UI_GEN_TIMEOUT_MS / 1000, return_when=asyncio.FIRST_COMPLETED
@@ -2251,6 +2282,15 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         # کش می‌کند و تلاشِ مجددِ همان پرامپت همان عکس را برمی‌دارد.
         timed_out = True
         log.warning("[%s] [GEN-UI] timeout: %s", acct.id, tracker.summary())
+        with suppress(Exception):
+            _probe = await _dom_img_probe(page)
+            log.warning("[%s] [GEN-UI] img-probe: %s", acct.id, _probe)
+            _LAST_GEN_DIAG[acct.id] = {
+                "at": time.strftime("%H:%M:%S"),
+                "summary": tracker.summary(),
+                "imgs_on_page": _probe,
+                "reqs_after_submit": tracker.req_seen[-14:],
+            }
         _watch_late_generation(acct, page, fut, prompt_norm, _on_response, tracker)
         raise HTTPException(
             status_code=504,
@@ -3311,6 +3351,8 @@ async def debug_info(account_id: Optional[str] = None) -> Any:
                 buttons: [...document.querySelectorAll('button,[role=button],a')].slice(0, 12)
                     .map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().slice(0, 30)),
                 iframes: document.querySelectorAll('iframe').length,
+                imgs: [...document.querySelectorAll('img')].filter(i => i.naturalWidth >= 150).slice(-6)
+                    .map(i => (i.currentSrc || i.src || '').slice(0, 110)),
                 scripts: document.scripts.length,
                 inner: [innerWidth, innerHeight], dpr: window.devicePixelRatio,
                 webgl: webgl,
@@ -3324,8 +3366,10 @@ async def debug_info(account_id: Optional[str] = None) -> Any:
         "enabled": acct.is_enabled(),
         "disabled_reason": acct.disabled_reason or None,
         "sw_raster": SW_RASTER_ON,
+        "last_gen": _LAST_GEN_DIAG.get(acct.id),
         "dom": dom,
-        "events": _PAGE_EVENTS.get(acct.id, [])[-12:],
+        "events": [e for e in _PAGE_EVENTS.get(acct.id, [])
+                   if "gstatic.com/_/mss" not in e and "google-analytics" not in e][-6:],
     }
 
 
