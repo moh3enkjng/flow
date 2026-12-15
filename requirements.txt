@@ -1,0 +1,19 @@
+# Google Flow image service (main.py) — Python 3.11+
+
+# Web framework + ASGI server
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+
+# Request/response models (also pulled in by fastapi; pinned loosely on purpose)
+pydantic>=2.0
+
+# Browser automation
+# ⚠️ Must match the Docker image tag exactly:
+#    mcr.microsoft.com/playwright/python:v1.49.0-noble
+playwright==1.49.0
+
+# Anti-automation fingerprint patches (stealth_async API exists only in 1.x)
+playwright-stealth==1.0.6
+
+# playwright-stealth imports pkg_resources, which needs setuptools (<81)
+setuptools<81
