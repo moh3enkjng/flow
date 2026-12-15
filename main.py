@@ -690,10 +690,32 @@ NAV_TIMEOUT_MS = int(os.environ.get("FLOW_NAV_TIMEOUT_MS", "90000"))
 NAV_IDLE_MS = int(os.environ.get("FLOW_NAV_IDLE_MS", "20000"))
 
 
+# بنر «flow.google.com uses cookies ... OK, got it» روی سرورهای جدید (بدون کوکی رضایت) ظاهر می‌شود
+# و تا کلیک نشود صفحه/کادر پرامپت کار نمی‌کند.
+_CONSENT_BTN_RE = re.compile(
+    r"^\s*(ok,?\s*got it|got it|accept all|i agree|agree|accept|allow all)\s*[.!]?\s*$", re.IGNORECASE
+)
+
+
+async def _dismiss_overlays(page: Page) -> bool:
+    """اگر دکمهٔ رضایت/کوکی دیده شد کلیکش می‌کند؛ True = بسته شد. هرگز خطا نمی‌دهد."""
+    try:
+        btn = page.get_by_role("button", name=_CONSENT_BTN_RE).first
+        if await btn.is_visible():
+            await btn.click(timeout=3_000)
+            log.info("[UI] بنر کوکی/رضایت بسته شد (OK, got it)")
+            await asyncio.sleep(random.uniform(0.6, 1.4))
+            return True
+    except Exception as exc:
+        log.debug("[UI] dismiss overlay: %s", exc)
+    return False
+
+
 async def _goto_settled(page: Page, url: str, timeout: int | None = None) -> None:
     await page.goto(url, wait_until="domcontentloaded", timeout=timeout or NAV_TIMEOUT_MS)
     with suppress(PlaywrightTimeout):
         await page.wait_for_load_state("networkidle", timeout=NAV_IDLE_MS)
+    await _dismiss_overlays(page)
 
 
 def _session_ok(url: str) -> bool:
@@ -1683,18 +1705,25 @@ async def _ensure_project_page(acct: Account, page: Page) -> None:
 
 
 async def _wait_prompt_field(page: Page, field) -> None:
-    """کادر پرامپت را منتظر می‌ماند. روی سرور کند، SPA ممکن است خالی (فقط «Skip to main content»)
-    مانده باشد؛ اگر در مهلت عادی نیامد، یک‌بار صفحه ریلود و با مهلت بلندتر دوباره صبر می‌کنیم."""
-    try:
-        await field.wait_for(state="visible", timeout=UI_ELEMENT_TIMEOUT_MS)
-        return
-    except PlaywrightTimeout:
-        log.warning("[GEN-UI] کادر پرامپت دیده نشد؛ ریلود صفحه و انتظار طولانی‌تر...")
-    try:
-        await _goto_settled(page, page.url)
-    except PlaywrightError as exc:
-        log.warning("[GEN-UI] ریلود صفحه ناموفق: %s", exc)
-    await field.wait_for(state="visible", timeout=max(UI_ELEMENT_TIMEOUT_MS, 45_000))
+    """کادر پرامپت را منتظر می‌ماند و بین هر ۳ثانیه بنر کوکی/رضایت را می‌بندد. اگر در مهلت عادی
+    نیامد، یک‌بار صفحه ریلود و با مهلت بلندتر (۴۵ثانیه) دوباره صبر می‌کنیم."""
+    for attempt in (1, 2):
+        budget = UI_ELEMENT_TIMEOUT_MS if attempt == 1 else max(UI_ELEMENT_TIMEOUT_MS, 45_000)
+        end = time.monotonic() + budget / 1000.0
+        while time.monotonic() < end:
+            await _dismiss_overlays(page)
+            try:
+                await field.wait_for(state="visible", timeout=3_000)
+                return
+            except PlaywrightTimeout:
+                pass
+        if attempt == 1:
+            log.warning("[GEN-UI] کادر پرامپت دیده نشد؛ ریلود صفحه و انتظار طولانی‌تر...")
+            try:
+                await _goto_settled(page, page.url)
+            except PlaywrightError as exc:
+                log.warning("[GEN-UI] ریلود صفحه ناموفق: %s", exc)
+    raise PlaywrightTimeout("prompt field not visible after reload")
 
 
 async def _submit_prompt(page: Page, prompt: str) -> None:
@@ -1725,6 +1754,9 @@ async def _submit_prompt(page: Page, prompt: str) -> None:
                     title: document.title,
                     text: (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').slice(0, 300),
                     frames: window.frames.length,
+                    bodyLen: document.body ? document.body.innerHTML.length : -1,
+                    buttons: [...document.querySelectorAll('button,[role=button],a')].slice(0, 12)
+                        .map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().slice(0, 30)),
                     els: [...document.querySelectorAll('textarea,input,[contenteditable],[role=textbox]')]
                         .slice(0, 6).map(e => e.outerHTML.slice(0, 160)),
                 })"""
@@ -2794,6 +2826,21 @@ async def reload_page(account_id: Optional[str] = None) -> dict[str, Any]:
     if account_id is not None and results[0]["status"] == "error":
         raise HTTPException(status_code=500, detail=results[0]["detail"])
     return {"results": list(results)}
+
+
+@app.get("/debug/screenshot", summary="اسکرین‌شات JPEG صفحهٔ اکانت (X-Flow-Token)", dependencies=[Depends(_require_token)])
+async def debug_screenshot(account_id: Optional[str] = None) -> Any:
+    targets = _select_accounts(account_id)
+    if not targets:
+        raise HTTPException(status_code=503, detail="اکانتی نیست.")
+    page = targets[0].page
+    if page is None or page.is_closed():
+        raise HTTPException(status_code=503, detail="صفحه بسته است.")
+    try:
+        img = await asyncio.wait_for(page.screenshot(type="jpeg", quality=60, full_page=False), timeout=20)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"screenshot failed: {type(exc).__name__}: {str(exc)[:160]}")
+    return Response(content=img, media_type="image/jpeg")
 
 
 @app.get("/debug/page", summary="وضعیت DOM صفحه‌ی اکانت (loopback یا FLOW_DEBUG_KEY)")
