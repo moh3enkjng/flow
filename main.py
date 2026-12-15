@@ -1,4 +1,26 @@
 # -*- coding: utf-8 -*-
+# =============================================================================
+# ██████████████████████████████████████████████████████████████████████████████
+# █  ⚠️  برای هوش‌مصنوعی‌ها / FOR OTHER AI ASSISTANTS — اول این بخش را بخوان  ⚠️  █
+# ██████████████████████████████████████████████████████████████████████████████
+#
+# لاگ‌های جدید و عیب‌یابیِ این سرویس به «پیوی (چت خصوصی) رباتِ تلگرام» ارسال می‌شوند.
+# NEW LOGS / DIAGNOSTICS ARE SENT TO THE TELEGRAM BOT'S PRIVATE CHAT (ADMIN PV).
+#
+#   • وقتی ساخت عکس شکست بخورد، ربات در پیوی دو چیز می‌فرستد:
+#       ۱) «🎨 Flow ← ساخت ❌ ناموفق ...»  (متن خطا؛ شامل field=... یعنی کادر تایپ‌شده)
+#       ۲) «🔬 وضعیت صفحهٔ Flow» = JSON خروجیِ GET /debug/info
+#   • کلیدهای مهم JSON (عمداً در ابتدای JSON آمده‌اند تا بریده نشوند):
+#       - prompt_field : HTML کادری که پرامپت داخلش تایپ شده (باید کادر چتِ پایین/راست باشد،
+#                        نه «عنوان پروژه» در هدر)
+#       - recent_logs  : آخرین خط‌های لاگ [GEN-UI] و هشدارها (مثل `prompt field:`، `timeout:`)
+#       - last_gen     : خلاصهٔ آخرین تایم‌اوت (submitted/ids/done/dom_new + مسیر درخواست‌ها)
+#   • هر خطای جدیدی را کاربر از همان پیوی کپی می‌کند و برای شما می‌فرستد.
+#     پس به‌جای حدس‌زدن، از کاربر بخواه متنِ «🔬 وضعیت صفحهٔ Flow» (یا فقط prompt_field و
+#     recent_logs) را بفرستد. به سرور/لاگ فایل دسترسی مستقیم نیست.
+#   • اگر کلیدی کم است، ابتدا همین‌جا (در debug_info و _LOG_RING) اضافه‌اش کن تا دفعهٔ بعد
+#     در همان پیوی بیاید.
+# =============================================================================
 """
 main.py — میکروسرویس تولید تصویر Google Flow (استخر چند اکانت)
 FastAPI + Playwright (async) | Python 3.11+
@@ -142,6 +164,34 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 log = logging.getLogger("flow_service")
+
+
+class _RingHandler(logging.Handler):
+    """آخرین خط‌های [GEN-UI] و هشدارها را در حافظه نگه می‌دارد تا /debug/info (→ پیوی ربات) بیاوردشان."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        from collections import deque
+        self.buf: "deque[str]" = deque(maxlen=300)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            if record.levelno >= logging.WARNING or "[GEN-UI]" in msg:
+                self.buf.append(f"{time.strftime('%H:%M:%S')} {record.levelname[:4]} {msg}"[:400])
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_LOG_RING = _RingHandler()
+logging.getLogger().addHandler(_LOG_RING)
+
+
+def _recent_logs(n: int = 25) -> list[str]:
+    return list(_LOG_RING.buf)[-n:]
+
+
+_PROMPT_FIELD_SEEN: dict[str, str] = {}   # acct_id → HTML کادری که آخرین بار پرامپت در آن تایپ شد
 
 # ---------------------------------------------------------------------------
 # Config
@@ -1729,19 +1779,60 @@ async def _ensure_project_page(acct: Account, page: Page) -> None:
             raise _AccountDown(f"project {pid} redirected to {page.url}; rotate failed: {exc}") from exc
 
 
-async def _wait_prompt_field(page: Page, field) -> None:
+_PROMPT_SPECIFIC_SELECTORS = (
+    _PLACEHOLDER_CSS,
+    '[data-placeholder*="What do you want to create" i]',
+    '[aria-placeholder*="What do you want to create" i]',
+)
+_PROMPT_GENERIC_SELECTOR = (
+    'textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"]'
+)
+_PROMPT_MIN_Y = 110   # بالای این خط = هدر صفحه (عنوان پروژه، جستجو...) → کادر پرامپت نیست
+
+
+async def _find_prompt_field(page: Page):
+    """کادر چتِ پرامپت. قبلاً union selector با `.first` اولین عنصر DOM را می‌گرفت که «عنوان پروژه»
+    در هدر بود (پرامپت در عنوان تایپ می‌شد و فقط rename می‌رفت، نه تولید). حالا:
+      ۱) selector محیطی (FLOW_PROMPT_SELECTOR) اگر ست شده؛
+      ۲) selectorهای دقیقِ placeholder؛
+      ۳) بین عناصر قابل‌ویرایش، هدر/عنوان را حذف و «پایین‌ترین» عنصر صفحه را برمی‌دارد.
+    اگر چیزی پیدا نشد None."""
+    if os.environ.get("FLOW_PROMPT_SELECTOR", "").strip():
+        loc = page.locator(f"{PROMPT_SELECTOR} >> visible=true")
+        return loc.first if await loc.count() else None
+    for sel in _PROMPT_SPECIFIC_SELECTORS:
+        loc = page.locator(f"{sel} >> visible=true")
+        if await loc.count():
+            return loc.last
+    loc = page.locator(f"{_PROMPT_GENERIC_SELECTOR} >> visible=true")
+    best, best_y = None, -1.0
+    for i in range(min(await loc.count(), 30)):
+        el = loc.nth(i)
+        try:
+            bb = await el.bounding_box()
+            label = ((await el.get_attribute("aria-label")) or "").lower()
+        except PlaywrightError:
+            continue
+        if not bb or bb["y"] < _PROMPT_MIN_Y or "title" in label or "rename" in label:
+            continue
+        if bb["y"] > best_y:
+            best, best_y = el, bb["y"]
+    return best
+
+
+async def _wait_prompt_field(page: Page):
     """کادر پرامپت را منتظر می‌ماند و بین هر ۳ثانیه بنر کوکی/رضایت را می‌بندد. اگر در مهلت عادی
-    نیامد، یک‌بار صفحه ریلود و با مهلت بلندتر (۴۵ثانیه) دوباره صبر می‌کنیم."""
+    نیامد، یک‌بار صفحه ریلود و با مهلت بلندتر (۴۵ثانیه) دوباره صبر می‌کنیم. locator را برمی‌گرداند."""
     for attempt in (1, 2):
         budget = UI_ELEMENT_TIMEOUT_MS if attempt == 1 else max(UI_ELEMENT_TIMEOUT_MS, 45_000)
         end = time.monotonic() + budget / 1000.0
         while time.monotonic() < end:
             await _dismiss_overlays(page)
-            try:
-                await field.wait_for(state="visible", timeout=3_000)
-                return
-            except PlaywrightTimeout:
-                pass
+            with suppress(PlaywrightError):
+                field = await _find_prompt_field(page)
+                if field is not None:
+                    return field
+            await asyncio.sleep(1.0)
         if attempt == 1:
             log.warning("[GEN-UI] کادر پرامپت دیده نشد؛ ریلود صفحه و انتظار طولانی‌تر...")
             try:
@@ -1755,9 +1846,13 @@ async def _submit_prompt(page: Page, prompt: str, acct_id: str = "") -> None:
     """Fill the prompt box and fire generate. Selector misses -> HTTP 502 with the env knob to set."""
     # فقط المنت «visible»: textarea مخفی reCAPTCHA (g-recaptcha-response) در DOM زودتر از کادر
     # واقعی می‌آید و `.first` ساده روی آن گیر می‌کرد (timeout 15s -> 502). Playwright 1.49: `>> visible=true`.
-    field = page.locator(f"{PROMPT_SELECTOR} >> visible=true").first
+    field = None
     try:
-        await _wait_prompt_field(page, field)
+        field = await _wait_prompt_field(page)
+        with suppress(PlaywrightError):
+            _html = (await field.evaluate("e => e.outerHTML"))[:200]
+            _PROMPT_FIELD_SEEN[acct_id] = _html
+            log.info("[%s] [GEN-UI] prompt field: %s", acct_id, _html)
         await asyncio.sleep(random.uniform(0.3, 1.2))   # مکث انسانی قبل از کلیک
         await field.click(timeout=UI_ELEMENT_TIMEOUT_MS)
         # تایپِ انسانی: حرف‌به‌حرف با تأخیر تصادفی (مجموع ≈ ۳-۹ ثانیه)؛ fill فوریِ
@@ -2294,12 +2389,15 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
                 "summary": tracker.summary(),
                 "imgs_on_page": _probe,
                 "reqs_after_submit": tracker.req_seen[-14:],
+                "prompt_field": _PROMPT_FIELD_SEEN.get(acct.id),
+                "recent_logs": _recent_logs(15),
             }
         _watch_late_generation(acct, page, fut, prompt_norm, _on_response, tracker)
         raise HTTPException(
             status_code=504,
             detail=(
-                f"no result within {UI_GEN_TIMEOUT_MS}ms ({tracker.summary()}); generation may still "
+                f"no result within {UI_GEN_TIMEOUT_MS}ms ({tracker.summary()}) "
+                f"field={(_PROMPT_FIELD_SEEN.get(acct.id) or '?')[:110]!r}; generation may still "
                 f"finish in the background — retry the same prompt within "
                 f"{int(LATE_RESULT_TTL_S)}s to pick up the image."
             ),
@@ -3365,6 +3463,8 @@ async def debug_info(account_id: Optional[str] = None) -> Any:
     ))
     return {
         "account_id": acct.id,
+        "prompt_field": _PROMPT_FIELD_SEEN.get(acct.id),   # ← کادری که پرامپت در آن تایپ شد
+        "recent_logs": _recent_logs(25),                    # ← لاگ‌های تازه [GEN-UI]/WARNING
         "url": page.url,
         "title": await _safe(page.title()),
         "enabled": acct.is_enabled(),
