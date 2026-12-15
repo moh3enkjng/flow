@@ -1,0 +1,2853 @@
+# -*- coding: utf-8 -*-
+"""
+main.py — میکروسرویس تولید تصویر Google Flow (استخر چند اکانت)
+FastAPI + Playwright (async) | Python 3.11+
+
+معماری:
+  - یک Browser مشترک؛ برای هر اکانت یک BrowserContext + Page مجزا
+  - هر اکانت: lock، project_id، image_count، boot_cache، فایل live و keepalive اختصاصی
+  - /generate: Round-Robin + failover خودکار روی خطای سهمیه/احراز هویت
+  - /edit: آپلود عکس (maseQ) + تولید با referenceImageMediaIds، همان pool و failover
+  - /generate (پیش‌فرض FLOW_GEN_MODE=ui): پرامپت داخل UI تایپ و submit می‌شود و URL تصویر از
+    پاسخ شبکه‌ی batchexecute (ogiZ0b) که خود صفحه می‌فرستد گرفته می‌شود (listener روی page)
+  - FLOW_GEN_MODE=rpc و /edit: pipeline قدیمی داخل مرورگر (reCAPTCHA Enterprise + window.fetch)
+
+کوکی‌ها (در COOKIES_DIR، پیش‌فرض کنار main.py):
+  cookies.json / cookies1.json / cookies_foo.json ...   ← فایل پایه (Cookie-Editor یا export_cookies.py)
+  cookies1.live.json                                    ← نسخه‌ی تمدیدشده؛ خودکار نوشته می‌شود
+  هر stem یک اکانت است. اگر فایل پایه از live جدیدتر باشد (کوکی تازه گذاشته‌ای) پایه برنده است.
+  COOKIES_JSON (env) هم به‌عنوان اکانت اضافه «cookies.env» شمرده می‌شود.
+
+ضدِ منقضی‌شدن کوکی (v3.1):
+  - RotateCookies: هر چند تیکِ keepalive یک‌بار به accounts.google.com/RotateCookiesPage
+    می‌رویم (origin=flow) تا خودِ سرویس «چرخانندهٔ» نشست باشد و کوکی تازه ذخیره شود —
+    چرخشِ مرورگرِ دیگری (همان‌جایی که کوکی را از آن صادر کرده‌ای) دیگر کوکی‌های ما را
+    باطل نمی‌کند. FLOW_ROTATE_COOKIES=0 خاموشش می‌کند.
+  - Cookie-watcher: هر Set-Cookie گوگل روی صفحه، بلافاصله (debounce ~3s) در فایل live
+    ذخیره می‌شود؛ چرخش وسطِ تولید عکس هم از دست نمی‌رود.
+  - فینگرپرینت ثابتِ هر اکانت ({stem}.fp.json در LIVE_DIR): UA/viewport/locale/TZ یک‌بار
+    انتخاب و برای همیشه ثابت می‌شود (تغییرِ UA وسطِ عمرِ کوکی = سیگنال automation).
+    FLOW_USER_AGENT (env) UA را دستی تعیین می‌کند؛ UA موبایل ⇒ context موبایل با تاچ.
+    ⚠️ اگر کوکی‌ها از Safari/iPhone صادر شده‌اند (مثل FLOW-REC v1)، ماندگاری با صادرکردن
+    از Chrome بیشتر است؛ با موتور Chromium فقط UA کافی نیست.
+  - رفتار انسانی: تایپ حرف‌به‌حرف با تأخیر تصادفی، موس منحنی‌مانند، jitter گستردهٔ
+    keepalive (۰.۷۵-۱.۳۵×) و مکث‌های تصادفی بین کارها.
+  - /cookies (loopback یا FLOW_DEBUG_KEY): کوکی‌های تازهٔ هر اکانت را JSON برمی‌گرداند.
+  - FLOW_BL_FALLBACK / FLOW_MODEL: مقادیر RPC قابل‌تنظیم از env شدند.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import sys
+import tempfile
+import time
+import urllib.parse
+import uuid
+from collections import OrderedDict
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Iterator, Optional
+
+import secrets
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    Page,
+    Response as PlaywrightResponse,
+    async_playwright,
+)
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+try:
+    from playwright_stealth import stealth_async
+except ImportError:  # pkg_resources/setuptools missing on py3.12 -> fallback to minimal init-script
+    stealth_async = None
+try:
+    from playwright_stealth import StealthConfig
+except ImportError:
+    StealthConfig = None
+
+_STEALTH_JS_TEMPLATE = """
+((cfg) => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    window.chrome = window.chrome || { runtime: {}, app: { isInstalled: false }, csi: () => {}, loadTimes: () => {} };
+    try { Object.defineProperty(navigator, 'languages', { get: () => cfg.languages }); } catch (e) {}
+    try { Object.defineProperty(navigator, 'plugins', { get: () => {
+        const mk = (name, desc, fn) => ({ name, description: desc, filename: fn, length: 1,
+            0: { type: 'application/pdf', suffixes: 'pdf', description: desc } });
+        const arr = [mk('Chrome PDF Viewer', 'Portable Document Format', 'internal-pdf-viewer'),
+                     mk('Chromium PDF Viewer', 'Portable Document Format', 'internal-pdf-viewer'),
+                     mk('Microsoft Edge PDF Viewer', 'Portable Document Format', 'internal-pdf-viewer'),
+                     mk('WebKit built-in PDF', 'Portable Document Format', 'internal-pdf-viewer')];
+        arr.refresh = () => {};
+        return arr;
+    } }); } catch (e) {}
+    try { Object.defineProperty(navigator, 'platform', { get: () => cfg.platform }); } catch (e) {}
+    try { Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => cfg.cores }); } catch (e) {}
+    try { Object.defineProperty(navigator, 'deviceMemory', { get: () => cfg.memory }); } catch (e) {}
+    const origQuery = window.navigator.permissions && window.navigator.permissions.query;
+    if (origQuery) {
+        window.navigator.permissions.query = (p) => origQuery(p).then((r) =>
+            (p && p.name === 'notifications' ? Object.defineProperty(r, 'state', { get: () => Notification.permission }) : r));
+    }
+    try {
+        const getParameter = WebGLRenderingContext.prototype.getParameter;
+        WebGLRenderingContext.prototype.getParameter = function (p) {
+            if (p === 37445) return 'Intel Inc.';
+            if (p === 37446) return 'Intel Iris OpenGL Engine';
+            return getParameter.apply(this, arguments);
+        };
+    } catch (e) {}
+})
+"""
+
+
+def _stealth_js_for(ua: str, languages: list[str]) -> str:
+    platform = "Win32"
+    if "Macintosh" in ua or "iPhone" in ua or "iPad" in ua:
+        platform = "iPhone" if "iPhone" in ua else "MacIntel"
+    elif "Android" in ua:
+        platform = "Linux armv8l"
+    elif "Linux" in ua and "Android" not in ua:
+        platform = "Linux x86_64"
+    cfg = {
+        "languages": languages or ["en-US", "en"],
+        "platform": platform,
+        "cores": 8,
+        "memory": 8,
+    }
+    # IIFE: ((cfg) => {...})({...});  — یک statement معتبر برای add_init_script
+    return _STEALTH_JS_TEMPLATE + "(" + json.dumps(cfg) + ");"
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+    stream=sys.stdout,
+)
+log = logging.getLogger("flow_service")
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# NEED: در Docker/Railway/Render این مسیر باید روی volume دائمی باشد، وگرنه با redeploy
+#       project_id ها (*.project) پاک می‌شوند. کوکی‌های live حالا در LIVE_DIR (پیش‌فرض /tmp) هستند
+#       و با ری‌استارت کانتینر پاک می‌شوند؛ برای ماندگاری LIVE_COOKIES_DIR را روی volume قابل‌نوشتن بگذار.
+COOKIES_DIR = os.environ.get("COOKIES_DIR", APP_DIR)
+# فایل‌های runtime (*.live.json و *.live.json.tmp) همیشه در یک پوشه‌ی قابل‌نوشتن ساخته می‌شوند
+# تا روی کانتینر با فایل‌سیستم read-only خطای Errno 30 ندهند. tmp و فایل نهایی در همین
+# پوشه‌اند، پس os.replace اتمیک می‌ماند (بدون جابجایی بین فایل‌سیستم‌ها).
+# ⚠️ پیش‌فرض دیگر /tmp نیست (با ری‌استارت پاک می‌شد و کوکی‌های چرخیده از دست می‌رفتند):
+# اول زیرپوشهٔ «live» کنار کوکی‌ها (دائمی)، اگر نوشتنی نبود فقط همان‌وقت /tmp.
+
+
+def _default_live_dir() -> str:
+    cand = os.path.join(COOKIES_DIR, "live")
+    try:
+        os.makedirs(cand, mode=0o700, exist_ok=True)
+        probe = os.path.join(cand, ".write_probe")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.unlink(probe)
+        return cand
+    except OSError:
+        return os.path.join(tempfile.gettempdir(), "flow_cookies_live")
+
+
+LIVE_DIR = os.environ.get("LIVE_COOKIES_DIR") or _default_live_dir()
+# COOKIES_FORCE_ENV=1 → همه‌ی فایل‌های *.live.json نادیده گرفته می‌شوند
+COOKIES_FORCE_ENV = os.environ.get("COOKIES_FORCE_ENV", "").strip() == "1"
+ENV_STEM = "cookies.env"
+
+# پروژه‌ی قدیمی تک‌اکانتی؛ فقط از env — دیگر UUID هاردکد داخل سورس نیست.
+LEGACY_PROJECT_ID = os.environ.get("FLOW_PROJECT_ID", "").strip()
+FLOW_ORIGIN = "https://flow.google.com"
+BATCH_PATH = "/_/AiSandboxAngularFrontend/data/batchexecute"
+
+SITE_KEY = "6LdsFiUsAAAAAIjVDZcuLhaHiDn5nnHVXVRQGeMV"
+RECAPTCHA_ACTION = "IMAGE_GENERATION"
+
+RPC_ID = "ogiZ0b"
+MODEL_KEY = os.environ.get("FLOW_MODEL", "BELUGA")
+# از کپچر واقعی (FLOW-REC v1): bl زندهٔ فلو در زمان ضبط. صفحهٔ زنده معمولاً cfb2h تازه
+# می‌دهد؛ این فقط فالبکِ اولین بوت است که باگ نباشد.
+BL_FALLBACK = os.environ.get(
+    "FLOW_BL_FALLBACK", "boq_labs-ai-sandbox-frontend_20261213.08_p0"
+)
+
+# --- Cookie keepalive (anti-expiry) -----------------------------------------
+# گوگل نشست‌ها را با accounts.google.com/RotateCookiesPage هر ۱۰-۱۵ دقیقه می‌چرخاند و
+# هر چرخش، کوکی‌های قبلی را باطل می‌کند. اگر ما خودمان «چرخاننده» باشیم و کوکی تازه را
+# ذخیره کنیم، کوکی‌ها عملاً بی‌نهایت زنده می‌مانند (مستندسازی‌شده در Bard-API issue #231).
+ROTATE_COOKIES_ON = os.environ.get("FLOW_ROTATE_COOKIES", "1").strip().lower() not in ("0", "false", "off", "no")
+ROTATE_COOKIES_URL = (
+    "https://accounts.google.com/RotateCookiesPage?og_pid=0&rot=1"
+    "&origin=" + urllib.parse.quote(FLOW_ORIGIN, safe="") + "&exp_id=0"
+)
+# ذخیرهٔ فوری کوکی‌ها وقتی گوگل Set-Cookie می‌فرستد (debounce ثانیه)
+COOKIE_SYNC_DEBOUNCE_S = float(os.environ.get("FLOW_COOKIE_SYNC_DEBOUNCE_S", "3"))
+# هر این‌قدر ثانیه کوکی‌های زندهٔ صفحه خوانده و (اگر عوض شده باشد) ذخیره می‌شوند —
+# بدون ناوبری، فقط برداشت از context. ناوبری/چرخشِ واقعی با keepalive می‌ماند چون
+# درخواستِ هر ۳۰ ثانیه به گوگل خودش سیگنال bot است.
+COOKIE_SYNC_INTERVAL_S = float(os.environ.get("FLOW_COOKIE_SYNC_INTERVAL_S", "30"))
+# توکن اختیاری سرویس: اگر ست شود، همهٔ اندپوینت‌های حساس هدر X-Flow-Token می‌خواهند.
+# کوکی گوگل = دسترسی کامل اکانت؛ سرویسِ بی‌توکن روی IP عمومی یعنی هر کسی عکس می‌سازد.
+FLOW_API_TOKEN = os.environ.get("FLOW_API_TOKEN", "").strip()
+
+# --- Per-account fingerprint --------------------------------------------------
+# اکانت‌ها با UA ثابت اجرا می‌شوند و اثر انگشت (UA/viewport/locale/TZ) در فایل
+# {stem}.fp.json کنار فایل live ذخیره می‌شود تا بین ری‌استارت‌ها هیچ‌وقت عوض نشود.
+# تغییر UA وسط عمرِ یک کوکی، سیگنال قوی «automation» برای گوگل است (UA ↔ client-hints
+# ↔ navigator.platform باید همیشه هم‌خوان بمانند).
+FLOW_USER_AGENT = os.environ.get("FLOW_USER_AGENT", "").strip()
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+_MOBILE_RE = re.compile(r"iPhone|iPad|Android|Mobile", re.I)
+
+def _ua_is_mobile(ua: str) -> bool:
+    return bool(_MOBILE_RE.search(ua or ""))
+
+# --- Project rotation ------------------------------------------------------
+MAX_IMAGES_PER_PROJECT = int(os.environ.get("MAX_IMAGES_PER_PROJECT", "10"))
+BUGGED_RESPONSE_MAX_LEN = 300          # پاسخ کوتاه‌تر از این = پروژه باگ‌خورده (len≈226)
+ROTATE_TIMEOUT_MS = 45_000
+# NEED: selector دکمه «New project» در صفحه‌ی خانه‌ی Flow.
+#   ریکاوری: flow.google.com را در Chrome باز کن → DevTools → روی دکمه راست‌کلیک
+#   → Inspect → یک CSS selector پایدار بساز → FLOW_NEW_PROJECT_SELECTOR=...
+NEW_PROJECT_SELECTOR = os.environ.get("FLOW_NEW_PROJECT_SELECTOR", "").strip()
+PROJECT_ID_RE = re.compile(r"/project/([0-9a-fA-F\-]{36})")
+
+# --- Keepalive / pool ------------------------------------------------------
+KEEPALIVE_INTERVAL_S = int(os.environ.get("KEEPALIVE_INTERVAL_S", "600"))
+AUTH_COOLDOWN_S = int(os.environ.get("AUTH_COOLDOWN_S", "900"))
+QUOTA_COOLDOWN_S = int(os.environ.get("QUOTA_COOLDOWN_S", "3600"))
+PAGE_COOLDOWN_S = int(os.environ.get("PAGE_COOLDOWN_S", "120"))
+# همهٔ اکانت‌ها مشغول بودند؟ این‌قدر برای آزاد شدن صبر کن (backpressure) بعد 503.
+BUSY_WAIT_S = float(os.environ.get("FLOW_BUSY_WAIT_S", "90"))
+# NEED: الگوی دقیق پاسخ «سهمیه تمام شد». ریکاوری: یک اکانت را عمداً به سقف برسان،
+#   LOG_LEVEL را DEBUG کن، خط [GEN-RAW] یا detail پاسخ 502 را کپی کن و
+#   کلمه‌ی کلیدی‌اش را در QUOTA_PATTERN بگذار. HTTP 429 همیشه سهمیه حساب می‌شود.
+# عمداً سخت‌گیر: عبارت‌های عمومی مثل «policy/sensitive/blocked» قبلاً پاسخ خراب را
+# به‌جای rotate پروژه، سهمیه/422 می‌کردند.
+QUOTA_RE = re.compile(
+    os.environ.get(
+        "QUOTA_PATTERN",
+        r"RESOURCE_EXHAUSTED"
+        r"|quota\s+(?:exceeded|exhausted|reached)"
+        r"|rate.?limit"
+        r"|too\s+many\s+requests"
+        r"|(?:generation|daily|image)\s+limit"
+        r"|limit\s+(?:has\s+been\s+)?(?:reached|exceeded)",
+    ),
+    re.IGNORECASE,
+)
+
+JS_TIMEOUT_MS = 30_000
+GENERATE_TIMEOUT_MS = 120_000  # 2 minutes for full generation
+
+# --- UI-driven generation (/generate) -------------------------------------
+# "ui": type prompt into the page, click generate, sniff the page's own ogiZ0b response.
+# "rpc": legacy path (window.fetch + reCAPTCHA token). Only this one honors seed / aspect_ratio.
+GEN_MODE = os.environ.get("FLOW_GEN_MODE", "ui").strip().lower()
+UI_GEN_TIMEOUT_MS = int(os.environ.get("FLOW_UI_GEN_TIMEOUT_MS", "60000"))   # gen takes ~15-25s
+UI_ELEMENT_TIMEOUT_MS = int(os.environ.get("FLOW_UI_ELEMENT_TIMEOUT_MS", "15000"))
+UI_SUBMIT_TIMEOUT_MS = 4_000
+# Flow (Angular) بعد از networkidle هم می‌تواند client-side به صفحه‌ی خانه ریدایرکت کند (پروژه‌ی نامعتبر)
+PROJECT_SETTLE_MS = int(os.environ.get("FLOW_PROJECT_SETTLE_MS", "3000"))
+# NEED: prompt field selector. Recipe: flow.google.com/project/<id> -> DevTools -> Inspect the
+#   prompt box -> pick a stable attribute (aria-label / role / placeholder) -> FLOW_PROMPT_SELECTOR=...
+_PLACEHOLDER_CSS = '[placeholder*="What do you want to create" i]'
+PROMPT_SELECTOR = os.environ.get(
+    "FLOW_PROMPT_SELECTOR",
+    f'{_PLACEHOLDER_CSS}, [data-placeholder*="What do you want to create" i], '
+    '[aria-placeholder*="What do you want to create" i], textarea, '
+    '[contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"]',
+).strip()
+# NEED: generate button selector. Same recipe -> FLOW_SUBMIT_SELECTOR=... Unset = role=button by
+#   name (generate|create|send|submit), then Enter key in the prompt field.
+# Icon-only arrow button (<svg>, no text) at the bottom-right of the prompt box. `.last` is applied in
+#   _submit_prompt: the arrow is the right-most svg button near the box. Build: not run against live Flow.
+SUBMIT_SELECTOR = os.environ.get(
+    "FLOW_SUBMIT_SELECTOR",
+    f'button[aria-label*="send" i], button[aria-label*="generate" i], '
+    f'button:has(svg):right-of({_PLACEHOLDER_CSS}):near({_PLACEHOLDER_CSS}, 160)',
+).strip()
+_SUBMIT_NAME_RE = re.compile(r"^\s*(generate|create|send|submit)\s*$", re.IGNORECASE)
+# Only accept the RPC whose payload carries this prompt (1 = on). Turn off if Flow rewrites prompts.
+MATCH_PROMPT_IN_RPC = os.environ.get("FLOW_MATCH_PROMPT", "1").strip() != "0"
+# NEED: exact safety-refusal wording. Recipe: send a prompt that trips the filter with
+#   LOG_LEVEL=DEBUG, copy the [GEN-RAW] line, put its keyword into SAFETY_PATTERN.
+# سخت‌گیر: فقط جملاتِ صریحِ ردِ ایمنی؛ کلماتِ تنها (policy/sensitive/blocked) رد نمی‌شوند.
+SAFETY_RE = re.compile(
+    os.environ.get(
+        "SAFETY_PATTERN",
+        r"safety\s+(?:filter|system|reason)"
+        r"|content\s+(?:policy|filter)"
+        r"|policy\s+violation"
+        r"|violat\w+\s+(?:our\s+)?(?:policies|the\s+terms)"
+        r"|prohibited\s+(?:content|request)"
+        r"|unsafe\s+(?:content|request|image)"
+        r"|blocked\s+by\s+(?:safety|policy)"
+        r"|sensitive\s+(?:content|request)"
+        r"|not\s+(?:allowed|permitted)\s+to\s+generate",
+    ),
+    re.IGNORECASE,
+)
+XSSI_PREFIX = ")]}'"
+# signed CDN image URL: https://flow-content.google/image/<id>[?<signed query>]
+_FLOW_IMG_RE = re.compile(
+    r"https://flow-content\.google/image/[A-Za-z0-9_-]+(?:\?[^\"'\s\\<>)\[\]]+)?"
+)
+
+# --- Edit (upload عکس + تولید با referenceImageMediaIds) --------------------
+UPLOAD_RPC_ID = "maseQ"
+UPLOAD_TIMEOUT_MS = int(os.environ.get("UPLOAD_TIMEOUT_MS", "60000"))
+EDIT_MAX_IMAGE_BYTES = int(os.environ.get("EDIT_MAX_IMAGE_BYTES", str(8 * 1024 * 1024)))
+EDIT_MAX_REFS = int(os.environ.get("EDIT_MAX_REFS", "3"))   # عکس مرجع اضافه (غیر از عکس اصلی)
+# NEED: action reCAPTCHA که وب‌اپ موقع آپلود (maseQ) می‌فرستد؛ در capture دیده نمی‌شود.
+#   ریکاوری: flow.google.com → DevTools → Network → فیلتر «recaptcha/enterprise/reload» یا
+#   «clr» → هنگام آپلود، پارامتر action در payload ریلود را بخوان → FLOW_UPLOAD_RECAPTCHA_ACTION=...
+UPLOAD_RECAPTCHA_ACTION = os.environ.get("FLOW_UPLOAD_RECAPTCHA_ACTION", RECAPTCHA_ACTION)
+# NEED: چیدمان پوزیشنال ogiZ0b برای ویرایش — در capture نیست (فقط لاگ WuwhI هست).
+#   ریکاوری: Flow → یک عکس آپلود کن + پرامپت ویرایش بزن → DevTools → Network → rpcids=ogiZ0b
+#   → Payload → f.req → رشته‌ی دوم (inner) را parse کن، مقادیر را با placeholder عوض کن
+#   (__PID__ __PROMPT__ __TOKEN__ __SEED__ __ASPECT__ __COUNT__ __THINK__ __REFS__
+#   __REFS_WRAPPED__ __U1__ __U2__ __U3__) و در FLOW_EDIT_TEMPLATE_FILE ذخیره کن.
+EDIT_TEMPLATE_FILE = os.environ.get(
+    "FLOW_EDIT_TEMPLATE_FILE", os.path.join(COOKIES_DIR, "edit_template.json")
+)
+
+ASPECT_MAP = {
+    "1:1": 1,
+    "4:3": 2,
+    "16:9": 3,
+    "9:16": 4,
+    "3:4": 5,
+}
+
+# ---------------------------------------------------------------------------
+# Cookie sanitizer (unchanged)
+# ---------------------------------------------------------------------------
+
+_INVALID_FIELDS = frozenset(
+    {
+        "hostOnly", "storeId", "expirationDate", "session", "id",
+        "firstPartyDomain", "partitionKey", "sameSiteCookiesEnabled",
+        "sourcePort", "sourceScheme",
+    }
+)
+
+_VALID_FIELDS = frozenset(
+    {"name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite", "url"}
+)
+
+_SAMESITE_MAP = {
+    "strict": "Strict",
+    "lax": "Lax",
+    "no_restriction": "None",
+    "none": "None",
+    "unspecified": "Lax",
+    "": "Lax",
+}
+
+
+def _sanitize_cookie(raw: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    name = raw.get("name", "")
+    value = raw.get("value")
+    if not name or value is None:
+        return None
+
+    out: dict[str, Any] = {}
+    for fld in _VALID_FIELDS - {"sameSite", "secure", "expires"}:
+        if fld in raw:
+            out[fld] = raw[fld]
+
+    if "expires" in raw and isinstance(raw["expires"], (int, float)):
+        out["expires"] = float(raw["expires"])
+    elif "expirationDate" in raw and isinstance(raw["expirationDate"], (int, float)):
+        out["expires"] = float(raw["expirationDate"])
+    if raw.get("session") is True:
+        out.pop("expires", None)
+
+    raw_ss = str(raw.get("sameSite") or raw.get("same_site") or "").lower().strip()
+    out["sameSite"] = _SAMESITE_MAP.get(raw_ss, "Lax")
+
+    force_secure = (
+        name.startswith("__Secure-")
+        or name.startswith("__Host-")
+        or out["sameSite"] == "None"
+    )
+    if force_secure:
+        out["secure"] = True
+    elif "secure" in raw:
+        out["secure"] = bool(raw["secure"])
+    else:
+        out["secure"] = False
+
+    if "domain" not in out and "url" not in out:
+        return None
+
+    out["name"] = str(name)
+    out["value"] = str(value)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Account discovery
+# ---------------------------------------------------------------------------
+
+# cookies.json | cookies1.json | cookies_x.json  و  *.live.json متناظر
+# \w* فقط حرف/عدد/زیرخط — تا «cookies1.fp.json» یا «cookies.tmp.json» اکانت حساب نشوند
+# (قبلاً stem «cookies1.fp» ساخته می‌شد و یک اکانتِ خالی به استخر اضافه می‌شد).
+_COOKIE_FILE_RE = re.compile(r"^(cookies\w*)(\.live)?\.json$")
+
+
+@dataclass(frozen=True)
+class AccountSpec:
+    stem: str                    # مثلاً "cookies1"
+    base_path: str | None        # cookies1.json (ممکن است نباشد)
+    live_path: str               # cookies1.live.json (مسیر نوشتن، ممکن است هنوز نباشد)
+    env_raw: str | None = None   # فقط برای اکانت COOKIES_JSON
+
+
+def _natural_key(text: str) -> list[Any]:
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", text)]
+
+
+def discover_accounts() -> list[AccountSpec]:
+    groups: dict[str, dict[str, str]] = {}
+    try:
+        names = os.listdir(COOKIES_DIR)
+    except OSError as exc:
+        raise RuntimeError(f"خواندن COOKIES_DIR ممکن نیست ({COOKIES_DIR}): {exc}") from exc
+
+    try:
+        os.makedirs(LIVE_DIR, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        log.warning("ساخت LIVE_DIR (%s) ناموفق: %s", LIVE_DIR, exc)
+
+    for name in names:
+        m = _COOKIE_FILE_RE.match(name)
+        if not m:
+            continue
+        stem = m.group(1)
+        if m.group(2):
+            # live قدیمی کنار main.py: یک‌بار به LIVE_DIR کپی می‌شود (mtime حفظ می‌شود)
+            dst = os.path.join(LIVE_DIR, name)
+            if not os.path.exists(dst):
+                with suppress(OSError):
+                    shutil.copy2(os.path.join(COOKIES_DIR, name), dst)
+            groups.setdefault(stem, {})
+        else:
+            groups.setdefault(stem, {})["base"] = os.path.join(COOKIES_DIR, name)
+
+    # stem هایی که فقط live دارند (مثلاً بعد از ری‌استارت بدون پایه) هم اکانت حساب می‌شوند
+    with suppress(OSError):
+        for name in os.listdir(LIVE_DIR):
+            m = _COOKIE_FILE_RE.match(name)
+            if m and m.group(2):
+                groups.setdefault(m.group(1), {})
+
+    env_raw = os.environ.get("COOKIES_JSON", "").strip()
+    if env_raw:
+        groups.setdefault(ENV_STEM, {})
+
+    specs: list[AccountSpec] = []
+    for stem in sorted(groups, key=_natural_key):
+        files = groups[stem]
+        specs.append(
+            AccountSpec(
+                stem=stem,
+                base_path=files.get("base"),
+                live_path=os.path.join(LIVE_DIR, f"{stem}.live.json"),
+                env_raw=env_raw if stem == ENV_STEM else None,
+            )
+        )
+    return specs
+
+
+def _parse_cookie_json(raw_json: str) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"JSON کوکی قابل parse نیست: {exc}") from exc
+    if isinstance(data, dict):
+        return [{"name": k, "value": v} for k, v in data.items()]
+    if isinstance(data, list):
+        return data
+    raise RuntimeError("فرمت کوکی ناشناخته است (نه list نه dict).")
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def _load_account_cookies(spec: AccountSpec, tag: str) -> list[dict[str, Any]]:
+    """
+    اولویت: live (اگر از پایه جدیدتر یا پایه نباشد) ← پایه ← COOKIES_JSON.
+    فایلی که خراب باشد رد می‌شود و منبع بعدی امتحان می‌شود.
+    """
+    sources: list[tuple[str, str | None]] = []
+
+    live_ok = (not COOKIES_FORCE_ENV) and os.path.isfile(spec.live_path)
+    base_ok = spec.base_path is not None and os.path.isfile(spec.base_path)
+
+    if live_ok and base_ok and spec.base_path is not None:
+        base_newer = os.path.getmtime(spec.base_path) > os.path.getmtime(spec.live_path)
+        order = ["base", "live"] if base_newer else ["live", "base"]
+    else:
+        order = [k for k, ok in (("live", live_ok), ("base", base_ok)) if ok]
+
+    for kind in order:
+        path = spec.live_path if kind == "live" else spec.base_path
+        sources.append((kind, path))
+    if spec.env_raw:
+        sources.append(("env", None))
+
+    for kind, path in sources:
+        try:
+            raw = spec.env_raw if kind == "env" else _read_text(path or "")
+            if not raw:
+                continue
+            cookies = _parse_cookie_json(raw)
+            log.info("[%s] کوکی‌ها از منبع «%s» خوانده شد (%d)", tag, kind, len(cookies))
+            return cookies
+        except (OSError, RuntimeError) as exc:
+            log.warning("[%s] منبع «%s» رد شد: %s", tag, kind, exc)
+
+    raise RuntimeError(f"هیچ منبع کوکی معتبری برای {spec.stem} پیدا نشد.")
+
+
+# ---------------------------------------------------------------------------
+# Errors that drive pool failover
+# ---------------------------------------------------------------------------
+
+class _AccountUnavailable(Exception):
+    """اکانت فعلاً قابل استفاده نیست؛ pool باید سراغ اکانت بعدی برود."""
+
+    def __init__(self, message: str, reason: str, cooldown_s: int) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.cooldown_s = cooldown_s
+
+
+class _AuthError(_AccountUnavailable):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, "auth", AUTH_COOLDOWN_S)
+
+
+class _QuotaError(_AccountUnavailable):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, "quota", QUOTA_COOLDOWN_S)
+
+
+class _AccountDown(_AccountUnavailable):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, "page", PAGE_COOLDOWN_S)
+
+
+class _BuggedProject(Exception):
+    """پاسخ کوتاه (~226B) از گوگل — پروژه‌ی فعلی گیر کرده."""
+
+
+# ---------------------------------------------------------------------------
+# Account + app state
+# ---------------------------------------------------------------------------
+
+@dataclass(eq=False)
+class Account:
+    id: str
+    spec: AccountSpec
+    index: int
+    context: BrowserContext | None = None
+    page: Page | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    project_id: str | None = None
+    image_count: int = 0                       # در پروژه‌ی فعلی
+    total_images: int = 0                      # از ابتدای عمر پروسه
+    boot_cache: dict[str, str] = field(default_factory=dict)   # at, bl, sid
+    cookie_sig: str = ""
+    fingerprint: dict[str, Any] = field(default_factory=dict)
+    _cookie_sync_task: "asyncio.Task[None] | None" = None
+    keepalive_tick: int = 0
+    cookie_harvest_task: "asyncio.Task[None] | None" = None
+    disabled_until: float = 0.0                # time.monotonic()
+    disabled_reason: str = ""
+    last_error: str = ""
+    keepalive_task: "asyncio.Task[None] | None" = None
+
+    @property
+    def fp_path(self) -> str:
+        return os.path.join(LIVE_DIR, f"{self.spec.stem}.fp.json")
+
+    @property
+    def project_path(self) -> str:
+        return os.path.join(LIVE_DIR, f"{self.spec.stem}.project")
+
+    @property
+    def project_path_legacy(self) -> str:
+        """مسیر قدیمی کنار COOKIES_DIR — فقط برای خواندن (deployهای قبلی)."""
+        return os.path.join(COOKIES_DIR, f"{self.spec.stem}.project")
+
+    def is_enabled(self) -> bool:
+        return time.monotonic() >= self.disabled_until
+
+    def disabled_for(self) -> int:
+        return max(0, int(self.disabled_until - time.monotonic()))
+
+    def disable(self, reason: str, cooldown_s: int, detail: str) -> None:
+        self.disabled_until = time.monotonic() + cooldown_s
+        self.disabled_reason = reason
+        self.last_error = detail[:300]
+        log.warning(
+            "[%s] غیرفعال شد (%s) برای %ds — %s", self.id, reason, cooldown_s, detail[:200]
+        )
+
+    def enable(self) -> None:
+        if self.disabled_reason:
+            log.info("[%s] دوباره فعال شد.", self.id)
+        self.disabled_until = 0.0
+        self.disabled_reason = ""
+
+
+class AppState:
+    browser: Browser | None = None
+    accounts: list[Account]
+    _rr: int
+
+    def __init__(self) -> None:
+        self.accounts = []
+        self._rr = 0
+
+    def get(self, account_id: str) -> Account | None:
+        for acct in self.accounts:
+            if acct.id == account_id:
+                return acct
+        return None
+
+    def pick(self, exclude: set[str]) -> Account | None:
+        """
+        Round-Robin روی اکانت‌های فعال که هنوز امتحان نشده‌اند — با ترجیحِ اکانتِ آزاد:
+        اکانتی که lock آن گرفته شده (تولید/keepalive) رد می‌شود تا درخواست پشتِ اکانتِ
+        مشغول صف نبندد در حالی که اکانت‌های دیگر بیکارند. اگر همه مشغول بودند،
+        اولینِ فعال برگردانده می‌شود (صفِ کوتاه) — backpressure در _dispatch صبر می‌کند.
+        """
+        n = len(self.accounts)
+        busy: Account | None = None
+        busy_idx = -1
+        for step in range(n):
+            idx = (self._rr + step) % n
+            acct = self.accounts[idx]
+            if acct.id in exclude or not acct.is_enabled():
+                continue
+            if acct.lock.locked():
+                if busy is None:
+                    busy, busy_idx = acct, idx
+                continue
+            self._rr = (idx + 1) % n
+            return acct
+        if busy is not None:
+            self._rr = (busy_idx + 1) % n
+            return busy
+        return None
+
+
+state = AppState()
+
+
+def _project_url(acct: Account, pid: str | None = None) -> str:
+    target = pid or acct.project_id
+    return f"{FLOW_ORIGIN}/project/{target}" if target else FLOW_ORIGIN
+
+
+def _session_ok(url: str) -> bool:
+    low = url.lower()
+    return not ("/about" in low or "accounts.google.com" in low or "signin" in low)
+
+
+# ---------------------------------------------------------------------------
+# Project-id persistence
+# ---------------------------------------------------------------------------
+
+def _resolve_initial_project(acct: Account) -> str | None:
+    env_key = f"FLOW_PROJECT_ID_{acct.id.upper()}"
+    from_env = os.environ.get(env_key, "").strip()
+    if from_env:
+        return from_env
+    for path in (acct.project_path, acct.project_path_legacy):
+        try:
+            saved = _read_text(path)
+            if PROJECT_ID_RE.search(f"/project/{saved}"):
+                return saved
+        except OSError:
+            pass
+    if acct.spec.stem == "cookies" and LEGACY_PROJECT_ID:
+        return LEGACY_PROJECT_ID
+    return None
+
+
+def _save_project_id(acct: Account) -> None:
+    if not acct.project_id:
+        return
+    try:
+        with open(acct.project_path, "w", encoding="utf-8") as f:
+            f.write(acct.project_id)
+    except OSError as exc:
+        log.warning("[%s] ذخیره‌ی project_id ناموفق: %s", acct.id, exc)
+
+
+# ---------------------------------------------------------------------------
+# Cookie injection + live sync
+# ---------------------------------------------------------------------------
+
+async def inject_cookies(
+    context: BrowserContext, cookies_raw: list[dict[str, Any]], tag: str
+) -> tuple[int, int]:
+    ok = 0
+    fail = 0
+    for raw in cookies_raw:
+        cookie = _sanitize_cookie(raw)
+        if cookie is None:
+            fail += 1
+            continue
+        try:
+            await context.add_cookies([cookie])  # type: ignore[list-item]
+            ok += 1
+        except Exception as exc:
+            fail += 1
+            log.warning("[%s] ❌ کوکی '%s' رد شد: %s", tag, cookie.get("name", "?"), exc)
+
+    log.info("[%s] تزریق کوکی تمام شد — موفق: %d | رد‌شده: %d", tag, ok, fail)
+    return ok, fail
+
+
+async def _save_live_cookies(acct: Account) -> None:
+    """
+    کوکی‌های تمدیدشده‌ی این اکانت را در فایل live خودش می‌نویسد.
+    فقط وقتی نشست معتبر است و مجموعه تغییر کرده؛ نوشتن اتمیک با مجوز 0600.
+    """
+    page = acct.page
+    try:
+        if page is None or page.is_closed() or not _session_ok(page.url):
+            return  # نشست پریده — فایل سالم را با کوکی‌های logged-out بازنویسی نکن
+        cookies = await page.context.cookies()
+        if not cookies:
+            return
+
+        sig = hashlib.sha256(
+            json.dumps(
+                sorted((c.get("domain", ""), c.get("name", ""), c.get("value", "")) for c in cookies)
+            ).encode("utf-8")
+        ).hexdigest()
+        if sig == acct.cookie_sig:
+            return
+
+        path = acct.spec.live_path
+        tmp = path + ".tmp"  # هم‌پوشه با path → os.replace اتمیک و بدون EXDEV
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cookies, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+        acct.cookie_sig = sig
+        log.info("[%s] [COOKIE-SYNC] ✅ %d کوکی در %s ذخیره شد.", acct.id, len(cookies), os.path.basename(path))
+    except Exception as exc:
+        log.warning("[%s] [COOKIE-SYNC] خطا در ذخیره کوکی‌ها: %s", acct.id, exc)
+
+
+# ---------------------------------------------------------------------------
+# Human-like mouse simulation (منحنی‌مانند + مکث‌های تصادفی)
+# ---------------------------------------------------------------------------
+
+async def _simulate_human_activity(page: Page) -> None:
+    try:
+        w = page.viewport_size or {}
+        w, h = int(w.get("width", 1366)), int(w.get("height", 768))
+        # حرکت در چند گام کوچک (منحنی، نه پرش) + مکث‌های تصادفی بین گام‌ها
+        for _ in range(random.randint(2, 4)):
+            x1, y1 = random.randint(50, w - 50), random.randint(50, h - 50)
+            steps = random.randint(4, 9)
+            for s in range(1, steps + 1):
+                await page.mouse.move(
+                    x1 + random.randint(-14, 14), y1 + random.randint(-10, 10)
+                )
+                await asyncio.sleep(random.uniform(0.01, 0.06))
+            await asyncio.sleep(random.uniform(0.15, 0.9))
+        await page.mouse.wheel(0, random.randint(60, 240))
+        await asyncio.sleep(random.uniform(0.2, 0.8))
+        await page.mouse.wheel(0, -random.randint(20, 120))
+        await asyncio.sleep(random.uniform(0.1, 0.5))
+    except Exception as exc:
+        log.warning("هشدار: mouse simulation ناموفق بود: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Cookie watcher — ذخیرهٔ فوری هر Set-Cookie گوگل (debounce)
+# ---------------------------------------------------------------------------
+
+def _attach_cookie_watcher(acct: Account) -> None:
+    """
+    روی responseهای صفحه listener می‌گذارد: هر پاسخی که از دامنه‌های گوگل Set-Cookie
+    داشته باشد (چرخشِ SID/HSID/__Secure-*) یک ذخیرهٔ debounceشدهٔ کوکی‌های زنده راند
+    می‌کند تا نسخهٔ تازه همیشه روی دیسک باشد — حتی وسط تولید عکس یا قبل از کرش.
+    پاسخهای 401/403 از فلو فقط لاگ می‌شوند (تشخیص اصلی با _session_ok است).
+    ⚠️ resp.headers در Playwright «هدرهای فشردهٔ بدون Set-Cookie» است؛ برای کوکی باید
+    await resp.all_headers() صدا زده شود (async) — listener sync است پس کار با
+    create_task انجام می‌شود.
+    """
+    page = acct.page
+    if page is None:
+        return
+
+    def _on_response(resp: PlaywrightResponse) -> None:
+        try:
+            url = (resp.url or "").lower()
+            if "google" not in url:
+                return
+            if resp.status in (401, 403):
+                log.warning("[%s] [COOKIE-WATCH] HTTP %d از %s", acct.id, resp.status, resp.url[:120])
+                return
+            task = acct._cookie_sync_task
+            if task is not None and not task.done():
+                return  # debounce از قبل زنده است
+            loop = asyncio.get_running_loop()
+            acct._cookie_sync_task = loop.create_task(
+                _cookie_watcher_check(acct, resp)
+            )
+        except Exception:
+            pass
+
+    page.on("response", _on_response)
+
+
+async def _cookie_watcher_check(acct: Account, resp: PlaywrightResponse) -> None:
+    """Set-Cookie را async از all_headers می‌خواند؛ بود → debounce و ذخیره."""
+    try:
+        headers = await resp.all_headers()
+    except Exception:
+        return
+    # all_headers کلیدها را ترکیب می‌کند؛ set-cookie اگر باشد چندتایی هم می‌شود
+    if not any(k.lower() == "set-cookie" for k in headers):
+        return
+    try:
+        await asyncio.sleep(COOKIE_SYNC_DEBOUNCE_S)
+        await _save_live_cookies(acct)
+        log.info("[%s] [COOKIE-WATCH] چرخش کوکی روی دیسک ذخیره شد.", acct.id)
+    except Exception as exc:
+        log.debug("[%s] [COOKIE-WATCH] ذخیرهٔ debounce ناموفق: %s", acct.id, exc)
+
+
+# ---------------------------------------------------------------------------
+# RotateCookies — خودِ سرویس «چرخانندهٔ» نشست گوگل می‌شود
+# ---------------------------------------------------------------------------
+
+async def _rotate_google_cookies(acct: Account) -> bool:
+    """
+    به accounts.google.com/RotateCookiesPage (origin=flow) می‌رود تا گوگل کوکی‌های
+    SID/HSID/__Secure-* را بچرخاند، بعد به صفحهٔ پروژه برمی‌گردد و کوکی‌های تازه را
+    ذخیره می‌کند. این همان مکانیزمی است که تبِ مرورگرِ واقعی هر ۱۰-۱۵ دقیقه انجام
+    می‌دهد و باطل‌کردنِ کوکی‌های صادرشده ریشهٔ «منقضی‌شدن بعد از چند عکس» است.
+    باید داخل acct.lock صدا زده شود. True = چرخش موفق.
+    """
+    page = acct.page
+    if page is None or page.is_closed():
+        return False
+    try:
+        await page.goto(ROTATE_COOKIES_URL, wait_until="domcontentloaded", timeout=30_000)
+        await asyncio.sleep(random.uniform(0.8, 2.0))
+        if "accounts.google.com/signin" in (page.url or "").lower():
+            log.warning("[%s] [ROTATE-COOKIE] به صفحهٔ ورود redirect شد — نشست مرده است.", acct.id)
+            return False
+        await page.goto(_project_url(acct), wait_until="domcontentloaded", timeout=60_000)
+        await asyncio.sleep(random.uniform(1.0, 2.5))
+        if not _session_ok(page.url):
+            log.warning("[%s] [ROTATE-COOKIE] بعد از چرخش نشست معتبر نیست: %s", acct.id, page.url)
+            return False
+        await _save_live_cookies(acct)
+        # توکن‌های bootstrap (at/bl/sid) بعد از چرخش کوکی تازه شوند
+        with suppress(Exception):
+            await _refresh_boot_tokens(acct)
+        log.info("[%s] [ROTATE-COOKIE] ✅ کوکی‌های گوگل چرخانده و ذخیره شدند.", acct.id)
+        return True
+    except Exception as exc:
+        log.warning("[%s] [ROTATE-COOKIE] ناموفق: %s", acct.id, exc)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap — extract at / bl / sid from live page
+# ---------------------------------------------------------------------------
+
+async def _refresh_boot_tokens(acct: Account) -> dict[str, str]:
+    """
+    SNlM0e (at), cfb2h (bl), FdrFJe (sid) را از محتوای زنده‌ی صفحه‌ی اکانت استخراج می‌کند.
+    در پایان کوکی‌های تمدیدشده را هم ذخیره می‌کند.
+    """
+    page = acct.page
+    if page is None or page.is_closed():
+        raise RuntimeError("صفحه‌ی اکانت آماده نیست.")
+
+    html = await page.content()
+
+    m_at = re.search(r'"SNlM0e"\s*:\s*"([^"]+)"', html)
+    m_bl = re.search(r'"cfb2h"\s*:\s*"([^"]+)"', html)
+    m_sid = re.search(r'"FdrFJe"\s*:\s*"([^"]+)"', html)
+
+    if not m_at:
+        log.warning("[%s] [BOOT] SNlM0e پیدا نشد، در حال ریلود صفحه...", acct.id)
+        await page.goto(_project_url(acct), wait_until="networkidle", timeout=60_000)
+        await _simulate_human_activity(page)
+        html = await page.content()
+        m_at = re.search(r'"SNlM0e"\s*:\s*"([^"]+)"', html)
+        m_bl = re.search(r'"cfb2h"\s*:\s*"([^"]+)"', html)
+        m_sid = re.search(r'"FdrFJe"\s*:\s*"([^"]+)"', html)
+
+    if not m_at:
+        raise RuntimeError("توکن SNlM0e حتی بعد از ریلود هم پیدا نشد — کوکی‌ها نامعتبر هستند.")
+
+    boot = {
+        "at": m_at.group(1),
+        "bl": m_bl.group(1) if m_bl else BL_FALLBACK,
+        "sid": m_sid.group(1) if m_sid else "",
+    }
+    acct.boot_cache = boot
+    log.info("[%s] [BOOT] توکن‌های bootstrap استخراج شدند (bl=%s)", acct.id, boot["bl"])
+    await _save_live_cookies(acct)
+    return boot
+
+
+# ---------------------------------------------------------------------------
+# Project rotation
+# ---------------------------------------------------------------------------
+
+async def _rotate_project(acct: Account, reason: str) -> str:
+    """
+    پروژه‌ی جدید برای همین اکانت می‌سازد، project_id را عوض می‌کند، bootstrap را از نو
+    می‌گیرد و شمارنده را صفر می‌کند. باید داخل acct.lock صدا زده شود.
+    ۱) کلیک روی «+» همین صفحه (سریع)؛ اگر URL عوض نشد
+    ۲) رفتن به صفحه‌ی خانه و کلیک دکمه‌ی ساخت پروژه.
+    در صورت شکست، به پروژه‌ی قبلی (اگر بود) برمی‌گردد و RuntimeError می‌دهد.
+    """
+    page = acct.page
+    if page is None or page.is_closed():
+        raise RuntimeError("صفحه‌ی اکانت آماده نیست.")
+
+    old_id = acct.project_id
+    log.info("[%s] [ROTATE] %s — ساخت پروژه‌ی جدید (قبلی: %s)", acct.id, reason, old_id)
+
+    def _is_new_project(url: str) -> bool:
+        m = PROJECT_ID_RE.search(url)
+        return bool(m) and m.group(1) != old_id
+
+    plus_css = (
+        'header button:has-text("+"), button:has-text("+"), '
+        '[aria-label*="new project" i], [aria-label*="create project" i]'
+    )
+
+    try:
+        created = False
+        try:
+            quick = page.locator(NEW_PROJECT_SELECTOR or plus_css).first
+            await quick.click(timeout=3_000)
+            await page.wait_for_url(_is_new_project, timeout=8_000)
+            created = True
+        except Exception as exc:
+            log.info("[%s] [ROTATE] کلیک سریع به پروژه‌ی جدید نرسید (%s)؛ مسیر صفحه‌ی خانه", acct.id, exc)
+
+        if not created:
+            await page.goto(FLOW_ORIGIN, wait_until="networkidle", timeout=30_000)
+            if not _session_ok(page.url):
+                raise _AuthError(f"نشست منقضی: {page.url}")
+            await _simulate_human_activity(page)
+            if NEW_PROJECT_SELECTOR:
+                btn = page.locator(NEW_PROJECT_SELECTOR)
+            else:
+                btn = page.get_by_role(
+                    "button", name=re.compile(r"(new|create)\s+project", re.I)
+                ).or_(page.locator(plus_css))
+            await btn.first.click(timeout=10_000)
+            await page.wait_for_url(_is_new_project, timeout=ROTATE_TIMEOUT_MS)
+
+        await page.wait_for_load_state("networkidle", timeout=15_000)
+        found = PROJECT_ID_RE.search(page.url)
+        if not found:
+            raise RuntimeError(f"project_id در URL نیست: {page.url}")
+        new_id = found.group(1)
+
+        acct.project_id = new_id
+        acct.image_count = 0
+        acct.boot_cache = {}
+        _save_project_id(acct)
+        await _refresh_boot_tokens(acct)
+        log.info("[%s] [ROTATE] پروژه‌ی جدید فعال شد: %s", acct.id, new_id)
+        return new_id
+    except _AccountUnavailable:
+        acct.project_id = old_id
+        raise
+    except Exception as exc:
+        log.error("[%s] [ROTATE] شکست: %s — بازگشت به پروژه‌ی %s", acct.id, exc, old_id)
+        acct.project_id = old_id
+        if old_id:
+            with suppress(Exception):
+                await page.goto(_project_url(acct, old_id), wait_until="networkidle", timeout=30_000)
+        raise RuntimeError(f"rotate ناموفق: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Session open / keepalive / lifecycle
+# ---------------------------------------------------------------------------
+
+async def _open_session(acct: Account) -> None:
+    """
+    صفحه را به پروژه‌ی اکانت می‌برد، اعتبار نشست را چک می‌کند، در صورت نبودن پروژه
+    یکی می‌سازد و bootstrap/کوکی‌ها را تازه می‌کند. داخل acct.lock صدا زده شود.
+    """
+    page = acct.page
+    if page is None or page.is_closed():
+        raise _AccountDown("صفحه بسته است.")
+
+    await page.goto(_project_url(acct), wait_until="networkidle", timeout=60_000)
+    if acct.project_id:
+        await page.wait_for_timeout(PROJECT_SETTLE_MS)
+    if not _session_ok(page.url):
+        raise _AuthError(f"نشست منقضی شده. URL: {page.url}")
+
+    if acct.project_id and acct.project_id not in page.url:
+        log.warning("[%s] پروژه‌ی %s وجود ندارد (ریدایرکت به %s)", acct.id, acct.project_id, page.url)
+        acct.project_id = None
+
+    if acct.project_id is None:
+        await _rotate_project(acct, "ساخت پروژه‌ی اولیه")
+    else:
+        await _simulate_human_activity(page)
+        try:
+            await _refresh_boot_tokens(acct)
+        except RuntimeError as exc:
+            raise _AuthError(str(exc)) from exc
+
+
+def _load_fingerprint(acct: Account) -> dict[str, Any]:
+    """
+    اثر انگشت ثابتِ هر اکانت (UA / viewport / locale / TZ / موبایل‌بودن) را می‌خواند یا
+    اولین‌بار می‌سازد و در {stem}.fp.json ذخیره می‌کند تا تا ابد ثابت بماند.
+    اولویت: فایل fp.json (باقی‌مانده از اجرای قبل) → FLOW_USER_AGENT → UA پیش‌فرض دسکتاپ.
+    """
+    fp: dict[str, Any] = {}
+    try:
+        with open(acct.fp_path, encoding="utf-8") as f:
+            fp = json.load(f)
+        if isinstance(fp, dict) and fp.get("ua"):
+            log.info("[%s] [FP] فینگرپرینت ثابت از %s (ua=%.60s)", acct.id, os.path.basename(acct.fp_path), fp["ua"])
+            return fp
+    except (OSError, ValueError):
+        pass
+
+    ua = FLOW_USER_AGENT or _DEFAULT_UA
+    mobile = _ua_is_mobile(ua)
+    if mobile:
+        # UA موبایل (مثل کپچر iPhone) ⇒ context موبایل: تاچ + viewport گوشی
+        viewport = {"width": 390, "height": 844} if "iPhone" in ua else {"width": 412, "height": 915}
+    else:
+        # رزولوشن رایج دسکتاپ با کمی jitter ثابت (یک‌بار انتخاب می‌شود و ذخیره می‌ماند)
+        w = random.choice([1366, 1440, 1536, 1600])
+        h = random.choice([768, 900, 864, 1080])
+        viewport = {"width": w, "height": h}
+    fp = {
+        "ua": ua,
+        "viewport": viewport,
+        "mobile": mobile,
+        "locale": "en-US",
+        "timezone": "America/New_York",
+    }
+    try:
+        os.makedirs(LIVE_DIR, mode=0o700, exist_ok=True)
+        tmp = acct.fp_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(fp, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, acct.fp_path)
+        log.info("[%s] [FP] فینگرپرینت جدید ذخیره شد (ua=%.60s mobile=%s)", acct.id, ua, mobile)
+    except OSError as exc:
+        log.warning("[%s] [FP] ذخیرهٔ فینگرپرینت ناموفق (حافظه‌ای استفاده می‌شود): %s", acct.id, exc)
+    return fp
+
+
+async def _new_context(browser: Browser, fp: dict[str, Any]) -> BrowserContext:
+    ua = str(fp.get("ua") or _DEFAULT_UA)
+    mobile = bool(fp.get("mobile"))
+    locale = str(fp.get("locale") or "en-US")
+    languages = [locale, "en"] if locale != "en" else ["en-US", "en"]
+    context = await browser.new_context(
+        user_agent=ua,
+        viewport=fp.get("viewport") or {"width": 1366, "height": 768},
+        locale=locale,
+        timezone_id=str(fp.get("timezone") or "America/New_York"),
+        java_script_enabled=True,
+        is_mobile=mobile,
+        has_touch=mobile,
+        device_scale_factor=3 if mobile else 1,
+        extra_http_headers={
+            "Accept-Language": ", ".join(f"{l};q={0.9 - i * 0.1:.1f}" for i, l in enumerate(languages)),
+            "Accept-Encoding": "gzip, deflate, br",
+        },
+    )
+    if mobile:
+        log.warning(
+            "[FP] UA موبایل با موتور Chromium اجرا می‌شود — اگر کوکی‌ها از Safari/iPhone آمده‌اند، "
+            "برای ماندگاری بیشتر کوکی را از Chrome صادر کن (UA هم‌خوان با موتور)."
+        )
+    return context
+
+
+async def _teardown_account(acct: Account) -> None:
+    task = acct._cookie_sync_task
+    if task is not None and not task.done():
+        task.cancel()
+    acct._cookie_sync_task = None
+    if acct.page is not None and not acct.page.is_closed():
+        with suppress(Exception):
+            await _save_live_cookies(acct)   # آخرین کوکی سالم قبل از بسته‌شدن
+        with suppress(Exception):
+            await acct.page.close()
+    acct.page = None
+    if acct.context is not None:
+        with suppress(Exception):
+            await acct.context.close()
+    acct.context = None
+
+
+async def _init_account(acct: Account, browser: Browser) -> None:
+    """context + کوکی + page + باز کردن نشست. داخل acct.lock یا قبل از شروع تسک‌ها."""
+    cookies_raw = _load_account_cookies(acct.spec, acct.id)
+    acct.fingerprint = _load_fingerprint(acct)
+    acct.context = await _new_context(browser, acct.fingerprint)
+    ok, _fail = await inject_cookies(acct.context, cookies_raw, acct.id)
+    if ok == 0:
+        raise _AuthError("هیچ کوکی‌ای با موفقیت تزریق نشد.")
+
+    acct.project_id = _resolve_initial_project(acct)
+    acct.page = await acct.context.new_page()
+    _attach_debug_listeners(acct)
+    _attach_cookie_watcher(acct)
+    # playwright-stealth==1.0.6 (API: stealth_async). init-script روی page ثبت می‌شود و با
+    # هر goto/reload keepalive دوباره اجرا می‌شود؛ باید قبل از اولین ناوبری صدا زده شود.
+    if stealth_async is not None:
+        # navigator_user_agent=False: getter تزریق‌شده‌ی stealth 1.0.6 با `ReferenceError: opts is not defined`
+        # می‌ترکد و اسکریپت‌های صفحه‌ی Flow که navigator.userAgent می‌خوانند را می‌کشد (body خالی).
+        # UA از قبل در _new_context ست شده؛ نیازی به این evasion نیست.
+        cfg = None
+        if StealthConfig is not None:
+            cfg = StealthConfig()
+            cfg.navigator_user_agent = False
+        await stealth_async(acct.page, cfg)
+    else:
+        log.warning("[%s] playwright_stealth در دسترس نیست؛ fallback کامل فعال شد", acct.id)
+        # fallback خودِ ما: platform/languages هم‌خوان با UA فینگرپرینت
+        await acct.page.add_init_script(
+            _stealth_js_for(str(acct.fingerprint.get("ua", _DEFAULT_UA)),
+                            [str(acct.fingerprint.get("locale", "en-US")), "en"])
+        )
+    log.info("[%s] باز کردن صفحه: %s", acct.id, _project_url(acct))
+    await _open_session(acct)
+    # بوت اول: کوکی‌های تازه‌شده (ممکن است گوگل هنگام ناوبری اول چرخانده باشد) ذخیره شود
+    with suppress(Exception):
+        await _rotate_google_cookies(acct)
+    acct.enable()
+    log.info("[%s] ✅ آماده (project=%s)", acct.id, acct.project_id)
+
+
+DEBUG_KEY = os.environ.get("FLOW_DEBUG_KEY", "").strip()   # خالی = /debug/page فقط از loopback
+_PAGE_EVENTS: dict[str, list[str]] = {}
+
+
+def _attach_debug_listeners(acct: Account) -> None:
+    """آخرین pageerror / console.error / requestfailed هر اکانت (سقف 30) برای /debug/page."""
+    buf = _PAGE_EVENTS.setdefault(acct.id, [])
+
+    def _push(msg: str) -> None:
+        buf.append(msg[:240])
+        del buf[:-30]
+
+    page = acct.page
+    if page is None:
+        return
+    page.on("pageerror", lambda e: _push(f"pageerror: {e}"))
+    page.on("console", lambda m: _push(f"console.{m.type}: {m.text}") if m.type in ("error", "warning") else None)
+    page.on("requestfailed", lambda r: _push(f"reqfailed: {r.url[:120]} {r.failure}"))
+
+
+async def _startup_account(acct: Account, browser: Browser) -> None:
+    try:
+        async with acct.lock:
+            await _init_account(acct, browser)
+    except _AccountUnavailable as exc:
+        acct.disable(exc.reason, exc.cooldown_s, str(exc))
+    except Exception as exc:
+        acct.disable("init", AUTH_COOLDOWN_S, f"راه‌اندازی ناموفق: {exc}")
+
+
+async def _keepalive_once(acct: Account) -> None:
+    if acct.context is None or acct.page is None or acct.page.is_closed():
+        if state.browser is None:
+            raise _AccountDown("browser موجود نیست.")
+        await _teardown_account(acct)
+        await _init_account(acct, state.browser)   # ریکاوری کامل
+        return
+    acct.keepalive_tick += 1
+    # هر تیکِ سوم: چرخشِ فعالِ کوکی از طریق RotateCookiesPage (خودِ سرویس مالکِ نشست
+    # می‌ماند و کوکی‌های صادرشدهٔ قبلی با چرخشِ مرورگرِ دیگری باطل نمی‌شوند).
+    if ROTATE_COOKIES_ON and acct.keepalive_tick % 3 == 0:
+        if await _rotate_google_cookies(acct):
+            if acct.disabled_reason in ("auth", "page", "init"):
+                acct.enable()
+            return
+        # چرخش نشد → همان مسیر ریلود کلاسیک
+    log.info("[%s] [KEEPALIVE] ریلود نشست برای تمدید کوکی‌ها...", acct.id)
+    await _open_session(acct)                        # goto + چک نشست + bootstrap + ذخیره‌ی کوکی
+    if acct.disabled_reason in ("auth", "page", "init"):
+        acct.enable()                                # نشست سالم است؛ سهمیه فقط با گذر زمان آزاد می‌شود
+
+
+async def _keepalive_loop(acct: Account, first_delay: float) -> None:
+    """
+    هر KEEPALIVE_INTERVAL_S ثانیه (با jitter گستردهٔ ۰.۷۵ تا ۱.۳۵ — تایمینگِ کاملاً
+    منظم خودش سیگنال bot است) صفحه‌ی اکانت را ناوبری/چرخش می‌کند تا گوگل کوکی‌ها را
+    rotate کند، سپس کوکی‌ها را در فایل live همین اکانت ذخیره می‌کند. اکانت‌های غیرفعال
+    (نشست پریده/صفحه‌ی بسته) هم اینجا ریکاوری می‌شوند.
+    """
+    await asyncio.sleep(first_delay)
+    while True:
+        # try-lock با ۵ ثانیه مهلت: اگر اکانت مشغولِ تولید/درخواست است، این دورِ
+        # keepalive رد می‌شود (رِند اکنون) تا تولیدِ کاربر تا ۶۰ ثانیه پشتِ ریلود قفل نخورد.
+        got = False
+        try:
+            await asyncio.wait_for(acct.lock.acquire(), timeout=5.0)
+            got = True
+        except asyncio.TimeoutError:
+            log.info("[%s] [KEEPALIVE] اکانت مشغول است؛ این دور رد شد.", acct.id)
+        if got:
+            try:
+                await _keepalive_once(acct)
+            except asyncio.CancelledError:
+                raise
+            except _AccountUnavailable as exc:
+                acct.disable(exc.reason, exc.cooldown_s, f"[KEEPALIVE] {exc}")
+            except Exception as exc:
+                log.warning("[%s] [KEEPALIVE] خطا: %s", acct.id, exc)
+            finally:
+                acct.lock.release()
+        await asyncio.sleep(KEEPALIVE_INTERVAL_S * random.uniform(0.75, 1.35))
+
+
+async def _cookie_harvest_loop(acct: Account, first_delay: float) -> None:
+    """
+    هر COOKIE_SYNC_INTERVAL_S ثانیه (پیش‌فرض ۳۰، با jitter ±۱۵٪) کوکی‌های زندهٔ
+    همین صفحه را از context می‌خواند و اگر تغییر کرده باشد فوراً در فایل live
+    ذخیره می‌کند. هیچ ناوبری/درخواستی به گوگل زده نمی‌شود (خواندنِ محلی jar) —
+    چرخشِ واقعیِ کوکی کارِ keepalive و RotateCookies است؛ این حلقه فقط تضمین
+    می‌کند هیچ نسخهٔ تازه‌ای حتی ۳۰ ثانیه هم روی دیسک نباشد و از دست نرود.
+    """
+    await asyncio.sleep(first_delay)
+    while True:
+        try:
+            page = acct.page
+            if page is not None and not page.is_closed() and _session_ok(page.url):
+                await _save_live_cookies(acct)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        await asyncio.sleep(COOKIE_SYNC_INTERVAL_S * random.uniform(0.85, 1.15))
+
+
+# ---------------------------------------------------------------------------
+# JS: execute batchexecute RPC inside the browser with window.fetch()
+# ---------------------------------------------------------------------------
+
+def _build_rpc_payload_js(
+    pid: str,
+    prompt: str,
+    seed: int,
+    aspect_val: int,
+    recaptcha_token: str,
+    boot: dict[str, str],
+) -> str:
+    """
+    یک قطعه JavaScript برمی‌گرداند که:
+      1. پی‌لود ogiZ0b را می‌سازد
+      2. با window.fetch() (کاملاً داخل مرورگر) ارسال می‌کند
+      3. متن پاسخ خام را برمی‌گرداند
+    """
+    u1 = str(uuid.uuid4()).upper()
+    u2 = str(uuid.uuid4()).upper()
+    u3 = str(uuid.uuid4()).upper()
+
+    recaptcha_part = [recaptcha_token, 1]
+
+    inner = [
+        None,
+        [
+            [
+                None, None, None, seed, aspect_val, MODEL_KEY, None,
+                [None, 22, None, None, None, pid, None, None, None, None, recaptcha_part],
+                [[[prompt]]],
+                None, None, None, u1, u2, 4,
+            ]
+        ],
+        1,
+        [None, 22, None, None, None, pid, None, None, None, None, recaptcha_part],
+        [u3],
+    ]
+
+    inner_json = json.dumps(inner, separators=(",", ":"), ensure_ascii=False)
+
+    envelope = [[[RPC_ID, inner_json, None, "generic"]]]
+    freq = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
+
+    req_id = str(random.randint(1000000, 9999999))
+    params = {
+        "rpcids": RPC_ID,
+        "source-path": f"/project/{pid}",
+        "bl": boot["bl"],
+        "hl": "en",
+        "_reqid": req_id,
+        "rt": "c",
+    }
+    if boot.get("sid"):
+        params["f.sid"] = boot["sid"]
+
+    query = urllib.parse.urlencode(params)
+    batch_url = f"{FLOW_ORIGIN}{BATCH_PATH}?{query}"
+
+    body_str = urllib.parse.urlencode({"f.req": freq, "at": boot["at"]}) + "&"
+
+    js = f"""
+async () => {{
+    const url = {json.dumps(batch_url)};
+    const body = {json.dumps(body_str)};
+
+    const resp = await fetch(url, {{
+        method: "POST",
+        headers: {{
+            "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+            "X-Same-Domain": "1",
+            "X-Goog-AuthUser": "0",
+        }},
+        credentials: "include",
+        body: body,
+    }});
+
+    if (!resp.ok) {{
+        throw new Error("HTTP_" + resp.status);
+    }}
+
+    return await resp.text();
+}}
+"""
+    return js
+
+
+# ---------------------------------------------------------------------------
+# Extract image URL from batchexecute response text
+# ---------------------------------------------------------------------------
+
+_ESC_U_RE = re.compile(r"\\+u([0-9a-fA-F]{4})")
+_ESC_SLASH_RE = re.compile(r"\\+/")
+
+
+def _unescape_flow_json(text: str) -> str:
+    t = _ESC_U_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    t = _ESC_SLASH_RE.sub("/", t)
+    return t.replace("\\=", "=").replace("\\&", "&")
+
+
+def _extract_image_urls(text: str, exclude_ids: tuple[str, ...] = ()) -> list[str]:
+    """همه‌ی URLهای تصویر یکتا به ترتیب ظاهر شدن؛ URLهای مربوط به exclude_ids (عکس‌های مرجع) حذف می‌شوند."""
+    cleaned = _unescape_flow_json(text)
+    patterns = [
+        re.compile(r'https://flow-content\.google/image/[^\s"\'\\\)\]<>]+'),
+        re.compile(r'https://[a-zA-Z0-9_\-\.]+\.googleusercontent\.com/[^\s"\'\\\)\]<>]+'),
+    ]
+    out: list[str] = []
+    for p in patterns:
+        for m in p.finditer(cleaned):
+            u = m.group(0).rstrip(",;)]}\\")
+            if "/a/" in u or "/ogw/" in u:
+                continue
+            if any(rid in u for rid in exclude_ids):
+                continue
+            if u not in out:
+                out.append(u)
+    return out
+
+
+def _extract_image_url(text: str, exclude_ids: tuple[str, ...] = ()) -> Optional[str]:
+    urls = _extract_image_urls(text, exclude_ids)
+    return urls[0] if urls else None
+
+
+# ---------------------------------------------------------------------------
+# Request model
+# ---------------------------------------------------------------------------
+
+class GenerateRequest(BaseModel):
+    prompt: str
+    aspect_ratio: int = Field(default=1, ge=1, le=5)
+    seed: Optional[int] = None
+
+
+class EditRequest(BaseModel):
+    """بدنه‌ی /edit — دقیقاً همان payloadی که google_flow.py می‌فرستد."""
+    prompt: str
+    image_b64: str
+    mime: str = "image/jpeg"
+    filename: str = "IMG_0001.jpeg"
+    extra_images_b64: list[str] = Field(default_factory=list)
+    aspect_ratio: int = Field(default=1, ge=1, le=5)
+    seed: Optional[int] = None
+    count: int = Field(default=1, ge=1, le=4)
+    thinking_level: str = "high"
+
+
+# ---------------------------------------------------------------------------
+# Pipeline (single attempt on one account)
+# ---------------------------------------------------------------------------
+
+async def _run_pipeline_rpc(acct: Account, req: GenerateRequest) -> dict[str, Any]:
+    """Legacy: window.fetch + reCAPTCHA. FLOW_GEN_MODE=rpc. داخل acct.lock صدا زده شود."""
+    page = acct.page
+    if page is None or page.is_closed() or acct.project_id is None:
+        raise _AccountDown("صفحه یا پروژه‌ی اکانت آماده نیست.")
+
+    # ── 2. فعالیت انسانی ─────────────────────────────────────────────
+    await _simulate_human_activity(page)
+
+    # ── 3. reCAPTCHA token ────────────────────────────────────────────
+    recaptcha_js = f"""
+    async () => {{
+        if (!window.grecaptcha || !window.grecaptcha.enterprise) {{
+            throw new Error("grecaptcha not loaded");
+        }}
+        return await window.grecaptcha.enterprise.execute(
+            '{SITE_KEY}',
+            {{ action: '{RECAPTCHA_ACTION}' }}
+        );
+    }}
+    """
+    try:
+        token = await asyncio.wait_for(
+            page.evaluate(recaptcha_js),
+            timeout=JS_TIMEOUT_MS / 1000,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail=f"زمان اجرای reCAPTCHA به پایان رسید ({JS_TIMEOUT_MS}ms).",
+        )
+    except Exception as exc:
+        err = str(exc)
+        if "grecaptcha not loaded" in err or "Cannot read properties" in err:
+            raise _AccountDown(f"reCAPTCHA لود نشده. URL: {page.url}") from exc
+        raise HTTPException(status_code=500, detail=f"خطا در reCAPTCHA: {err}")
+
+    if not token or not isinstance(token, str):
+        raise HTTPException(status_code=500, detail="توکن reCAPTCHA نامعتبر است.")
+
+    log.info("[%s] [GEN] توکن reCAPTCHA دریافت شد (len=%d)", acct.id, len(token))
+
+    # ── 4. Bootstrap tokens (با کش) ──────────────────────────────────
+    boot = acct.boot_cache
+    if not boot.get("at"):
+        try:
+            boot = await _refresh_boot_tokens(acct)
+        except RuntimeError as exc:
+            raise _AuthError(str(exc)) from exc
+
+    # ── 5. seed و aspect ─────────────────────────────────────────────
+    seed = req.seed if req.seed is not None else random.randint(100_000_000, 999_999_999)
+    aspect_val = req.aspect_ratio
+    pid = acct.project_id
+    prompt = req.prompt.strip()
+
+    log.info(
+        "[%s] [GEN] درخواست تولید تصویر — seed=%d aspect=%d prompt=%.60s",
+        acct.id, seed, aspect_val, prompt,
+    )
+
+    # ── 6. batchexecute RPC داخل مرورگر ──────────────────────────────
+    fetch_js = _build_rpc_payload_js(pid, prompt, seed, aspect_val, token, boot)
+
+    try:
+        raw_text = await asyncio.wait_for(
+            page.evaluate(fetch_js),
+            timeout=GENERATE_TIMEOUT_MS / 1000,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail=f"زمان تولید تصویر به پایان رسید ({GENERATE_TIMEOUT_MS}ms).",
+        )
+    except Exception as exc:
+        err_str = str(exc)
+        if "HTTP_429" in err_str:
+            raise _QuotaError("HTTP 429 از Flow") from exc
+        if "HTTP_400" in err_str or "HTTP_401" in err_str or "HTTP_403" in err_str:
+            log.warning("[%s] [GEN] session باطل شد، bootstrap reset...", acct.id)
+            acct.boot_cache = {}
+            raise _AuthError(f"نشست Google Flow باطل شد ({err_str})") from exc
+        raise HTTPException(status_code=500, detail=f"خطا در fetch RPC: {err_str}")
+
+    log.info("[%s] [GEN] پاسخ batchexecute دریافت شد (len=%d)", acct.id, len(raw_text or ""))
+    log.debug("[%s] [GEN-RAW] %.300s", acct.id, raw_text or "")
+
+    # ── 7. استخراج URL تصویر ─────────────────────────────────────────
+    img_url = _extract_image_url(raw_text or "")
+    if not img_url:
+        log.warning("[%s] [GEN] URL تصویر استخراج نشد، bootstrap refresh...", acct.id)
+        with suppress(Exception):
+            await _refresh_boot_tokens(acct)
+        if QUOTA_RE.search(raw_text or ""):
+            raise _QuotaError(f"پاسخ سهمیه: {' '.join((raw_text or '').split())[:150]}")
+        if len(raw_text or "") < BUGGED_RESPONSE_MAX_LEN:
+            raise _BuggedProject(f"len={len(raw_text or '')}")
+        short = " ".join((raw_text or "").split())[:200]
+        raise HTTPException(
+            status_code=502,
+            detail=f"تصویری تولید نشد. پاسخ خام: {short}",
+        )
+
+    log.info("[%s] [GEN] ✅ تصویر با موفقیت تولید شد: %s", acct.id, img_url[:80])
+    await _save_live_cookies(acct)
+
+    return {
+        "status": "ok",
+        "image_url": img_url,
+        "seed": seed,
+        "aspect_ratio": aspect_val,
+        "prompt": prompt,
+    }
+
+
+# ---------------------------------------------------------------------------
+# UI-driven generation: type prompt -> click generate -> sniff ogiZ0b response
+# ---------------------------------------------------------------------------
+
+def _strip_xssi(raw: str) -> str:
+    """Drop Google's XSSI guard `)]}'` (+ newline) from the head of a batchexecute body."""
+    body = raw.lstrip()
+    if body.startswith(XSSI_PREFIX):
+        body = body[len(XSSI_PREFIX):]
+    return body.lstrip("\r\n ")
+
+
+def _walk_strings(node: Any) -> Iterator[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for x in node:
+            yield from _walk_strings(x)
+    elif isinstance(node, dict):
+        for x in node.values():
+            yield from _walk_strings(x)
+
+
+def _extract_rpc_image_url(body: str) -> Optional[str]:
+    """
+    body = XSSI-stripped response. Preferred: decode the wrb.fr frame and regex the real strings
+    (no escaping noise). Fallback: regex over the unescaped raw text.
+    """
+    inner = _parse_batch_rpc(body, RPC_ID)
+    if inner is not None:
+        for text in _walk_strings(inner):
+            m = _FLOW_IMG_RE.search(text)
+            if m:
+                return m.group(0).rstrip(",;")
+    m = _FLOW_IMG_RE.search(_unescape_flow_json(body))
+    return m.group(0).rstrip(",;") if m else None
+
+
+def _rpc_error_reason(body: str) -> str:
+    """Short reason from an RPC error frame (wrb.fr with null payload / `er`), else head of body."""
+    for line in body.splitlines():
+        line = line.strip()
+        if not line.startswith("["):
+            continue
+        try:
+            chunk = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(chunk, list):
+            continue
+        for item in chunk:
+            if not (isinstance(item, list) and item):
+                continue
+            if item[0] == "er":
+                return _short(json.dumps(item, ensure_ascii=False), 200)
+            if item[0] == "wrb.fr" and len(item) > 2 and item[1] == RPC_ID and item[2] is None:
+                return _short(json.dumps(item, ensure_ascii=False), 200)
+    return _short(body, 200)
+
+
+def _payload_has_prompt(post_data: Optional[str], prompt_norm: str) -> bool:
+    """True if the request's f.req carries our prompt. Unparseable layout -> True (URL match only)."""
+    if not post_data:
+        return True
+    try:
+        freq = urllib.parse.parse_qs(post_data).get("f.req", [""])[0]
+        inner = json.loads(json.loads(freq)[0][0][1])
+    except (ValueError, IndexError, KeyError, TypeError):
+        return True
+    return any(prompt_norm in " ".join(t.split()) for t in _walk_strings(inner))
+
+
+def _is_gen_response(resp: PlaywrightResponse, prompt_norm: str) -> bool:
+    """POST /batchexecute whose rpcids (or payload) names ogiZ0b and carries this request's prompt."""
+    try:
+        req = resp.request
+        if req.method != "POST" or BATCH_PATH not in resp.url:
+            return False
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(resp.url).query)
+        ids = ",".join(qs.get("rpcids", [])).split(",")
+        post = req.post_data
+        if RPC_ID not in ids and RPC_ID not in (post or ""):
+            return False
+        return (not MATCH_PROMPT_IN_RPC) or _payload_has_prompt(post, prompt_norm)
+    except Exception:
+        return False
+
+
+async def _ensure_project_page(acct: Account, page: Page) -> None:
+    """Reuse the live authenticated page if it's on this project; otherwise navigate."""
+    pid = acct.project_id
+    if pid and pid in page.url and _session_ok(page.url):
+        return
+    try:
+        await page.goto(_project_url(acct), wait_until="networkidle", timeout=60_000)
+    except PlaywrightError as exc:
+        raise _AccountDown(f"navigation failed: {exc}") from exc
+    if pid:
+        await page.wait_for_timeout(PROJECT_SETTLE_MS)
+    if not _session_ok(page.url):
+        raise _AuthError(f"session expired: {page.url}")
+    if pid and pid not in page.url:
+        log.warning("[%s] project %s redirected to %s -> creating a new project", acct.id, pid, page.url)
+        try:
+            await _rotate_project(acct, "project redirected to home")
+        except RuntimeError as exc:
+            raise _AccountDown(f"project {pid} redirected to {page.url}; rotate failed: {exc}") from exc
+
+
+async def _submit_prompt(page: Page, prompt: str) -> None:
+    """Fill the prompt box and fire generate. Selector misses -> HTTP 502 with the env knob to set."""
+    # فقط المنت «visible»: textarea مخفی reCAPTCHA (g-recaptcha-response) در DOM زودتر از کادر
+    # واقعی می‌آید و `.first` ساده روی آن گیر می‌کرد (timeout 15s -> 502). Playwright 1.49: `>> visible=true`.
+    field = page.locator(f"{PROMPT_SELECTOR} >> visible=true").first
+    try:
+        await field.wait_for(state="visible", timeout=UI_ELEMENT_TIMEOUT_MS)
+        await asyncio.sleep(random.uniform(0.3, 1.2))   # مکث انسانی قبل از کلیک
+        await field.click(timeout=UI_ELEMENT_TIMEOUT_MS)
+        # تایپِ انسانی: حرف‌به‌حرف با تأخیر تصادفی (مجموع ≈ ۳-۹ ثانیه)؛ fill فوریِ
+        # Playwright یک سیگنال رفتاریِ کلاسیک bot است.
+        delay_ms = max(12, min(70, 7000 // max(1, len(prompt))))
+        try:
+            await field.type(prompt, delay=delay_ms, timeout=UI_ELEMENT_TIMEOUT_MS)
+        except PlaywrightTimeout:
+            await field.fill(prompt, timeout=UI_ELEMENT_TIMEOUT_MS)
+    except PlaywrightTimeout as exc:
+        try:
+            total = await page.locator(PROMPT_SELECTOR).count()
+            shown = await page.locator(f"{PROMPT_SELECTOR} >> visible=true").count()
+        except PlaywrightError:
+            total = shown = -1
+        try:
+            snap = await page.evaluate(
+                """() => ({
+                    title: document.title,
+                    text: (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').slice(0, 300),
+                    frames: window.frames.length,
+                    els: [...document.querySelectorAll('textarea,input,[contenteditable],[role=textbox]')]
+                        .slice(0, 6).map(e => e.outerHTML.slice(0, 160)),
+                })"""
+            )
+        except PlaywrightError as dbg_exc:
+            snap = {"error": str(dbg_exc)[:120]}
+        log.warning("[GEN-UI] prompt field miss: url=%s matches=%s visible=%s dom=%s", page.url, total, shown, snap)
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"prompt field not found/usable (matches={total}, visible={shown}, url={page.url}, dom={snap}); "
+                "set FLOW_PROMPT_SELECTOR."
+            ),
+        ) from exc
+
+    btn = (
+        page.locator(SUBMIT_SELECTOR) if SUBMIT_SELECTOR
+        else page.get_by_role("button", name=_SUBMIT_NAME_RE)
+    ).last
+    try:
+        await btn.click(timeout=UI_SUBMIT_TIMEOUT_MS)
+    except PlaywrightTimeout:
+        log.info("generate button not found (%s) -> Enter in prompt field", SUBMIT_SELECTOR or "role=button")
+        try:
+            await field.press("Enter", timeout=UI_ELEMENT_TIMEOUT_MS)
+        except PlaywrightTimeout as exc:
+            raise HTTPException(
+                status_code=502, detail="generate trigger failed; set FLOW_SUBMIT_SELECTOR."
+            ) from exc
+
+
+# ---------------------------------------------------------------------------
+# نتیجه‌های دیرهنگام: اگر UI از مهلتِ 504 بیشتر طول کشید ولی تولید در پس‌زمینه
+# تمام شد، نتیجه اینجا کش می‌شود (۱۰ دقیقه) و تلاشِ مجدد با همان پرامپت همان عکس را
+# برمی‌دارد — سهمیه مصرف‌شده به هدر نمی‌رود. پرامپتِ در حال تولید هم dedupe می‌شود:
+# تکرارِ هم‌زمانِ همان پرامپت به‌جای تولیدِ دوباره، روی نتیجه‌ی در جریان منتظر می‌ماند.
+# ---------------------------------------------------------------------------
+LATE_RESULT_TTL_S = float(os.environ.get("FLOW_LATE_RESULT_TTL_S", "600"))
+LATE_RESULT_WAIT_S = float(os.environ.get("FLOW_LATE_RESULT_WAIT_S", "240"))
+_LATE_RESULTS: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
+_PENDING_GENS: dict[str, float] = {}
+
+
+def _late_get(prompt_norm: str) -> dict | None:
+    hit = _LATE_RESULTS.get(prompt_norm)
+    if not hit:
+        return None
+    ts, result = hit
+    if time.monotonic() - ts > LATE_RESULT_TTL_S:
+        _LATE_RESULTS.pop(prompt_norm, None)
+        return None
+    return result
+
+
+def _watch_late_generation(acct: Account, page: Page, fut: "asyncio.Future[PlaywrightResponse]",
+                           prompt_norm: str, listener) -> None:
+    """پس از 504: listener را نگه می‌دارد و تا LATE_RESULT_WAIT_S منتظر پاسخ می‌ماند."""
+    _PENDING_GENS[prompt_norm] = time.monotonic()
+
+    def _cleanup() -> None:
+        _PENDING_GENS.pop(prompt_norm, None)
+        with suppress(Exception):
+            page.remove_listener("response", listener)
+        if not fut.done():
+            fut.cancel()
+        while len(_LATE_RESULTS) > 50:
+            _LATE_RESULTS.popitem(last=False)
+
+    async def _w() -> None:
+        try:
+            resp = await asyncio.wait_for(fut, timeout=LATE_RESULT_WAIT_S)
+            raw = await resp.text()
+            body = _strip_xssi(raw)
+            url = _extract_rpc_image_url(body)
+            if url:
+                _LATE_RESULTS[prompt_norm] = (time.monotonic(), {
+                    "status": "success", "image_url": url, "late": True,
+                    "account_id": acct.id, "project_id": acct.project_id,
+                })
+                log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام ثبت شد: %s", acct.id, url[:80])
+            else:
+                log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام بدون عکس بود.", acct.id)
+        except Exception:
+            pass
+        finally:
+            _cleanup()
+
+    asyncio.get_running_loop().create_task(_w())
+
+
+async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
+    """
+    UI-driven generation on the account's live page. داخل acct.lock صدا زده شود.
+    Listener is registered BEFORE the submit (no race), filtered to this request's ogiZ0b POST
+    (+ prompt match). On timeout the listener stays alive (late-result watcher) instead of
+    resetting the page — تولیدِ نیمه‌کاره سهمیه‌اش مصرف شده، پس نتیجه‌اش نگه داشته می‌شود.
+    """
+    page = acct.page
+    if page is None or page.is_closed() or acct.project_id is None:
+        raise _AccountDown("page or project not ready.")
+
+    prompt = req.prompt.strip()
+    prompt_norm = " ".join(prompt.split())
+    warnings: list[str] = []
+    if req.seed is not None:
+        warnings.append("seed is ignored in ui mode (FLOW_GEN_MODE=rpc honors it)")
+    if req.aspect_ratio != 1:
+        warnings.append("aspect_ratio is ignored in ui mode (FLOW_GEN_MODE=rpc honors it)")
+    if warnings:
+        log.warning("[%s] [GEN-UI] %s", acct.id, "; ".join(warnings))
+    log.info("[%s] [GEN-UI] prompt=%.60s", acct.id, prompt)
+
+    # نتیجهٔ دیرهنگامِ همین پرامپت؟ مستقیم برگردان (سهمیه قبلاً سوخته و عکس آماده است)
+    cached = _late_get(prompt_norm)
+    if cached:
+        log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام از کش برگردانده شد.", acct.id)
+        cached["warnings"] = warnings
+        return cached
+
+    # همان پرامپت همین الان در حال تولید است؟ (تکرار هم‌زمان بعد از 504) → منتظرش بمان
+    pend_ts = _PENDING_GENS.get(prompt_norm)
+    if pend_ts and time.monotonic() - pend_ts < LATE_RESULT_WAIT_S:
+        deadline = time.monotonic() + max(1.0, LATE_RESULT_WAIT_S - (time.monotonic() - pend_ts))
+        while time.monotonic() < deadline:
+            await asyncio.sleep(1.0)
+            cached = _late_get(prompt_norm)
+            if cached:
+                cached["warnings"] = warnings
+                return cached
+        raise HTTPException(
+            status_code=504,
+            detail="generation still running; retry the same prompt to pick up the result.",
+        )
+
+    await _ensure_project_page(acct, page)
+    await _simulate_human_activity(page)
+
+    loop = asyncio.get_running_loop()
+    fut: "asyncio.Future[PlaywrightResponse]" = loop.create_future()
+
+    def _on_response(resp: PlaywrightResponse) -> None:
+        if not fut.done() and _is_gen_response(resp, prompt_norm):
+            fut.set_result(resp)
+
+    page.on("response", _on_response)
+    timed_out = False
+    try:
+        await _submit_prompt(page, prompt)
+        resp = await asyncio.wait_for(fut, timeout=UI_GEN_TIMEOUT_MS / 1000)
+    except asyncio.TimeoutError:
+        # صفحه ریست نمی‌شود: تولید ممکن است در پس‌زمینه تمام شود؛ watcher نتیجه را
+        # کش می‌کند و تلاشِ مجددِ همان پرامپت همان عکس را برمی‌دارد.
+        timed_out = True
+        _watch_late_generation(acct, page, fut, prompt_norm, _on_response)
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"no ogiZ0b response within {UI_GEN_TIMEOUT_MS}ms; generation may still "
+                f"finish in the background — retry the same prompt within "
+                f"{int(LATE_RESULT_TTL_S)}s to pick up the image."
+            ),
+        )
+    except PlaywrightError as exc:
+        if "closed" in str(exc).lower():
+            raise _AccountDown(f"page closed during generation: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"UI automation error: {exc}") from exc
+    finally:
+        if not timed_out:
+            page.remove_listener("response", _on_response)
+            if not fut.done():
+                fut.cancel()
+
+    status = resp.status
+    try:
+        raw = await resp.text()
+    except PlaywrightError as exc:
+        raise HTTPException(status_code=502, detail=f"could not read RPC body: {exc}") from exc
+
+    body = _strip_xssi(raw)
+    log.info("[%s] [GEN-UI] ogiZ0b response status=%d len=%d", acct.id, status, len(body))
+    log.debug("[%s] [GEN-RAW] %.300s", acct.id, body)
+
+    if status == 429:
+        raise _QuotaError("HTTP 429 from Flow")
+    if status in (401, 403):
+        acct.boot_cache = {}
+        raise _AuthError(f"Flow session rejected (HTTP {status})")
+    if status >= 400:
+        raise HTTPException(status_code=502, detail=f"Flow RPC HTTP {status}: {_short(body)}")
+
+    img_url = _extract_rpc_image_url(body)
+    if not img_url:
+        # ترتیب مهم است: سهمیه (عبارت‌های سخت‌گیرِ مشخص) → پاسخِ کوتاهِ باگ‌خورده →
+        # ایمنی. قبلاً regexهای عمومی «policy/blocked» پاسخِ خراب را 422/سهمیه می‌کردند.
+        if QUOTA_RE.search(body):
+            raise _QuotaError(f"quota: {_short(body, 150)}")
+        if len(body) < BUGGED_RESPONSE_MAX_LEN:
+            raise _BuggedProject(f"len={len(body)}")
+        if SAFETY_RE.search(body):
+            raise HTTPException(
+                status_code=422, detail=f"generation blocked (safety/policy): {_rpc_error_reason(body)}"
+            )
+        raise HTTPException(
+            status_code=502, detail=f"no image in RPC response: {_rpc_error_reason(body)}"
+        )
+
+    log.info("[%s] [GEN-UI] image: %s", acct.id, img_url[:80])
+    await _save_live_cookies(acct)
+    out = {"status": "success", "image_url": img_url}
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Edit pipeline: آپلود (maseQ) → تولید با referenceImageMediaIds (ogiZ0b)
+# ---------------------------------------------------------------------------
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+_RECAPTCHA_JS = """
+async ([siteKey, action]) => {
+    if (!window.grecaptcha || !window.grecaptcha.enterprise) {
+        throw new Error("grecaptcha not loaded");
+    }
+    return await window.grecaptcha.enterprise.execute(siteKey, { action: action });
+}
+"""
+
+# بدنه‌ی عکس‌ها بزرگ است؛ به‌جای جاسازی در سورس JS به‌صورت آرگومان می‌رود.
+_BATCH_FETCH_JS = """
+async ({url, body}) => {
+    const resp = await fetch(url, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+            "X-Same-Domain": "1",
+            "X-Goog-AuthUser": "0",
+        },
+        credentials: "include",
+        body: body,
+    });
+    if (!resp.ok) {
+        throw new Error("HTTP_" + resp.status);
+    }
+    return await resp.text();
+}
+"""
+
+
+async def _get_recaptcha_token(page: Page, action: str) -> str:
+    try:
+        token = await asyncio.wait_for(
+            page.evaluate(_RECAPTCHA_JS, [SITE_KEY, action]),
+            timeout=JS_TIMEOUT_MS / 1000,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=504, detail=f"زمان اجرای reCAPTCHA به پایان رسید ({JS_TIMEOUT_MS}ms)."
+        )
+    except Exception as exc:
+        err = str(exc)
+        if "grecaptcha not loaded" in err or "Cannot read properties" in err:
+            raise _AccountDown(f"reCAPTCHA لود نشده. URL: {page.url}") from exc
+        raise HTTPException(status_code=500, detail=f"خطا در reCAPTCHA: {err}")
+    if not token or not isinstance(token, str):
+        raise HTTPException(status_code=500, detail="توکن reCAPTCHA نامعتبر است.")
+    return token
+
+
+def _batch_request(rpc_id: str, inner: Any, pid: str, boot: dict[str, str]) -> dict[str, str]:
+    """url + body یک batchexecute (همان قالب _build_rpc_payload_js) برای page.evaluate."""
+    inner_json = json.dumps(inner, separators=(",", ":"), ensure_ascii=False)
+    freq = json.dumps([[[rpc_id, inner_json, None, "generic"]]], separators=(",", ":"), ensure_ascii=False)
+    params = {
+        "rpcids": rpc_id,
+        "source-path": f"/project/{pid}",
+        "bl": boot["bl"],
+        "hl": "en",
+        "_reqid": str(random.randint(1000000, 9999999)),
+        "rt": "c",
+    }
+    if boot.get("sid"):
+        params["f.sid"] = boot["sid"]
+    return {
+        "url": f"{FLOW_ORIGIN}{BATCH_PATH}?{urllib.parse.urlencode(params)}",
+        "body": urllib.parse.urlencode({"f.req": freq, "at": boot["at"]}) + "&",
+    }
+
+
+async def _batch_fetch(
+    acct: Account, page: Page, rpc_id: str, inner: Any, pid: str, timeout_ms: int, what: str
+) -> str:
+    """
+    batchexecute داخل مرورگر. 401/403 → _AuthError، 429 → _QuotaError.
+    HTTP 400 یک‌بار با bootstrap تازه تکرار می‌شود (at کهنه)؛ اگر باز 400 بود یعنی payload رد شده
+    → HTTP 502 (اکانت غیرفعال نمی‌شود تا یک layout اشتباه کل استخر را نخواباند).
+    """
+    for attempt in (1, 2):
+        boot = acct.boot_cache
+        if not boot.get("at"):
+            try:
+                boot = await _refresh_boot_tokens(acct)
+            except RuntimeError as exc:
+                raise _AuthError(str(exc)) from exc
+        arg = _batch_request(rpc_id, inner, pid, boot)
+        try:
+            raw = await asyncio.wait_for(
+                page.evaluate(_BATCH_FETCH_JS, arg), timeout=timeout_ms / 1000
+            )
+            return raw or ""
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail=f"{what}: زمان درخواست به پایان رسید ({timeout_ms}ms).")
+        except Exception as exc:
+            err = str(exc)
+            if "HTTP_429" in err:
+                raise _QuotaError(f"{what}: HTTP 429 از Flow") from exc
+            if "HTTP_401" in err or "HTTP_403" in err:
+                acct.boot_cache = {}
+                raise _AuthError(f"{what}: نشست Google Flow باطل شد ({err})") from exc
+            if "HTTP_400" in err:
+                if attempt == 1:
+                    log.warning("[%s] [EDIT] %s → HTTP 400، bootstrap refresh و تلاش مجدد", acct.id, what)
+                    acct.boot_cache = {}
+                    continue
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"{what}: HTTP 400 — payload رد شد (چیدمان RPC یا action reCAPTCHA؟).",
+                ) from exc
+            raise HTTPException(status_code=500, detail=f"{what}: خطا در fetch RPC: {err}") from exc
+    raise HTTPException(status_code=502, detail=f"{what}: ناموفق.")  # pragma: no cover
+
+
+def _parse_batch_rpc(raw: str, rpc_id: str) -> Any:
+    """payload داخلی ["wrb.fr", rpc_id, "<json>"] را از پاسخ chunked (rt=c) درمی‌آورد."""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("["):
+            continue
+        try:
+            chunk = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(chunk, list):
+            continue
+        for item in chunk:
+            if (
+                isinstance(item, list)
+                and len(item) > 2
+                and item[0] == "wrb.fr"
+                and item[1] == rpc_id
+                and isinstance(item[2], str)
+            ):
+                try:
+                    return json.loads(item[2])
+                except ValueError:
+                    return None
+    return None
+
+
+def _short(text: str, n: int = 200) -> str:
+    return " ".join((text or "").split())[:n]
+
+
+async def _upload_reference(
+    acct: Account, page: Page, pid: str, b64: str, mime: str, filename: str
+) -> str:
+    """
+    آپلود یک عکس به پروژه (rpc maseQ) → media id.
+    inner (از curl کپچر):
+      [ctx(token,1), <b64>, mime, 1, null,null,null,null, filename, null, UUID, UUID]
+    پاسخ: [[<mediaId>, <projectId>, <uuid>, ...], ...]
+    """
+    token = await _get_recaptcha_token(page, UPLOAD_RECAPTCHA_ACTION)
+    ctx = [None, 22, None, None, None, pid, None, None, None, None, [token, 1]]
+    inner = [
+        ctx, b64, mime, 1, None, None, None, None, filename, None,
+        str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper(),
+    ]
+    raw = await _batch_fetch(acct, page, UPLOAD_RPC_ID, inner, pid, UPLOAD_TIMEOUT_MS, "upload")
+    log.debug("[%s] [UPLOAD-RAW] %.300s", acct.id, raw)
+
+    parsed = _parse_batch_rpc(raw, UPLOAD_RPC_ID)
+    media_id: Any = None
+    try:
+        media_id = parsed[0][0]  # type: ignore[index]
+    except (TypeError, IndexError, KeyError):
+        pass
+    if not (isinstance(media_id, str) and _UUID_RE.match(media_id)):
+        if QUOTA_RE.search(raw):
+            raise _QuotaError(f"upload: پاسخ سهمیه: {_short(raw, 150)}")
+        raise HTTPException(status_code=502, detail=f"آپلود عکس ناموفق. پاسخ خام: {_short(raw)}")
+    log.info("[%s] [EDIT] عکس آپلود شد → media_id=%s (%d bytes b64)", acct.id, media_id, len(b64))
+    return media_id
+
+
+def _fill_template(node: Any, vals: dict[str, Any]) -> Any:
+    """placeholderهای __X__ را در درخت JSON جایگزین می‌کند (مطابقت کامل → مقدار تایپ‌دار؛ داخل رشته → متنی)."""
+    if isinstance(node, str):
+        if node in vals:
+            return json.loads(json.dumps(vals[node]))
+        for key, val in vals.items():
+            if key in node and isinstance(val, (str, int)):
+                node = node.replace(key, json.dumps(str(val), ensure_ascii=False)[1:-1])
+        return node
+    if isinstance(node, list):
+        return [_fill_template(x, vals) for x in node]
+    if isinstance(node, dict):
+        return {k: _fill_template(v, vals) for k, v in node.items()}
+    return node
+
+
+def _load_edit_template() -> Any:
+    try:
+        raw = _read_text(EDIT_TEMPLATE_FILE)
+    except OSError:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"{EDIT_TEMPLATE_FILE} JSON معتبر نیست: {exc}"
+        ) from exc
+
+
+def _build_edit_inner(
+    pid: str, prompt: str, seed: int, aspect_val: int, count: int, thinking: str,
+    token: str, ref_ids: list[str],
+) -> Any:
+    ctx = [None, 22, None, None, None, pid, None, None, None, None, [token, 1]]
+    u1, u2, u3 = (str(uuid.uuid4()).upper() for _ in range(3))
+
+    template = _load_edit_template()
+    if template is not None:
+        return _fill_template(
+            template,
+            {
+                "__PID__": pid, "__PROMPT__": prompt, "__TOKEN__": token,
+                "__SEED__": seed, "__ASPECT__": aspect_val, "__COUNT__": count,
+                "__THINK__": thinking, "__REFS__": ref_ids,
+                "__REFS_WRAPPED__": [[r] for r in ref_ids],
+                "__U1__": u1, "__U2__": u2, "__U3__": u3,
+            },
+        )
+
+    # UNVERIFIED: چیدمان حدسی = ogiZ0b تولید + refs در idx 9 و thinkingLevel در idx 10.
+    # با FLOW_EDIT_TEMPLATE_FILE (نمونه‌ی واقعی) جایگزین می‌شود.
+    log.warning("[EDIT] %s پیدا نشد — چیدمان حدسی ogiZ0b استفاده شد.", EDIT_TEMPLATE_FILE)
+    return [
+        None,
+        [[
+            None, None, None, seed, aspect_val, MODEL_KEY, None, ctx,
+            [[[prompt]]], [[r] for r in ref_ids], thinking, None, u1, u2, 4,
+        ]],
+        1,
+        ctx,
+        [u3],
+    ]
+
+
+async def _run_edit_pipeline(acct: Account, req: EditRequest) -> dict[str, Any]:
+    """یک دور کامل ویرایش روی پروژه‌ی فعال اکانت. داخل acct.lock صدا زده شود."""
+    page = acct.page
+    if page is None or page.is_closed() or acct.project_id is None:
+        raise _AccountDown("صفحه یا پروژه‌ی اکانت آماده نیست.")
+    pid = acct.project_id
+
+    await _simulate_human_activity(page)
+
+    # ── 1. آپلود عکس اصلی + مرجع‌ها (ترتیب: اصلی اول) ────────────────
+    uploads: list[tuple[str, str, str]] = [(req.image_b64, req.mime, req.filename)]
+    for extra in req.extra_images_b64[:EDIT_MAX_REFS]:
+        uploads.append((extra, "image/jpeg", f"IMG_{random.randint(1000, 9999)}.jpeg"))
+
+    ref_ids: list[str] = []
+    for b64, mime, fname in uploads:
+        ref_ids.append(await _upload_reference(acct, page, pid, b64, mime, fname))
+
+    # ── 2. reCAPTCHA تازه برای تولید ────────────────────────────────
+    token = await _get_recaptcha_token(page, RECAPTCHA_ACTION)
+    log.info("[%s] [EDIT] توکن reCAPTCHA دریافت شد (len=%d)", acct.id, len(token))
+
+    seed = req.seed if req.seed is not None else random.randint(100_000_000, 999_999_999)
+    prompt = req.prompt.strip()
+    log.info(
+        "[%s] [EDIT] تولید — seed=%d aspect=%d refs=%d think=%s prompt=%.60s",
+        acct.id, seed, req.aspect_ratio, len(ref_ids), req.thinking_level, prompt,
+    )
+
+    inner = _build_edit_inner(
+        pid, prompt, seed, req.aspect_ratio, req.count, req.thinking_level, token, ref_ids
+    )
+    raw_text = await _batch_fetch(acct, page, RPC_ID, inner, pid, GENERATE_TIMEOUT_MS, "edit")
+    log.info("[%s] [EDIT] پاسخ batchexecute دریافت شد (len=%d)", acct.id, len(raw_text))
+    log.debug("[%s] [EDIT-RAW] %.300s", acct.id, raw_text)
+
+    # ── 3. استخراج URL (عکس‌های مرجع حذف می‌شوند) ───────────────────
+    urls = _extract_image_urls(raw_text, tuple(ref_ids))
+    if not urls:
+        log.warning("[%s] [EDIT] URL تصویر استخراج نشد، bootstrap refresh...", acct.id)
+        with suppress(Exception):
+            await _refresh_boot_tokens(acct)
+        if QUOTA_RE.search(raw_text):
+            raise _QuotaError(f"پاسخ سهمیه: {_short(raw_text, 150)}")
+        if len(raw_text) < BUGGED_RESPONSE_MAX_LEN:
+            raise _BuggedProject(f"len={len(raw_text)}")
+        raise HTTPException(
+            status_code=502, detail=f"ویرایش تصویری تولید نکرد. پاسخ خام: {_short(raw_text)}"
+        )
+
+    log.info("[%s] [EDIT] ✅ %d تصویر: %s", acct.id, len(urls), urls[0][:80])
+    await _save_live_cookies(acct)
+
+    return {
+        "status": "ok",
+        "mode": "edit",
+        "image_url": urls[0],
+        "image_urls": urls,
+        "seed": seed,
+        "aspect_ratio": req.aspect_ratio,
+        "prompt": prompt,
+        "reference_ids": ref_ids,
+    }
+
+
+async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -> dict[str, Any]:
+    """
+    اجرای pipeline (پیش‌فرض: تولید) روی یک اکانت (با lock اختصاصی خودش).
+    _AccountUnavailable به caller (failover) پرت می‌شود؛ HTTPException مستقیم به کلاینت.
+    """
+    async with acct.lock:
+        page = acct.page
+        if page is None or page.is_closed():
+            raise _AccountDown("صفحه‌ی مرورگر آماده نیست.")
+        if not _session_ok(page.url):
+            raise _AuthError(f"کوکی‌ها منقضی شده‌اند. URL فعلی: {page.url}")
+
+        # ── چرخش پیش‌دستانه‌ی پروژه ───────────────────────────────────
+        if acct.image_count >= MAX_IMAGES_PER_PROJECT:
+            try:
+                await _rotate_project(acct, f"سقف {MAX_IMAGES_PER_PROJECT} تصویر پر شد")
+            except _AccountUnavailable:
+                raise
+            except Exception as exc:
+                # ادامه روی پروژه‌ی قبلی؛ شمارنده صفر می‌شود تا هر درخواست rotate نخورد
+                log.warning("[%s] [GEN] rotate پیش‌دستانه ناموفق: %s", acct.id, exc)
+                acct.image_count = 0
+
+        bugged_retried = False
+        auth_retried = False
+        while True:
+            try:
+                result = await pipeline(acct, req)
+            except _BuggedProject as bug:
+                log.warning("[%s] [GEN] پاسخ کوتاه (%s) — پروژه باگ‌خورده", acct.id, bug)
+                if bugged_retried:
+                    raise HTTPException(
+                        status_code=502,
+                        detail="پاسخ باگ‌خورده حتی روی پروژه‌ی جدید.",
+                    )
+                bugged_retried = True
+                try:
+                    await _rotate_project(acct, "پاسخ باگ‌خورده")
+                except _AccountUnavailable:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=str(exc))
+                continue
+            except _AuthError as err:
+                # یک بار bootstrap تازه و تلاش مجدد روی همین اکانت؛ بعدش failover
+                if auth_retried:
+                    raise
+                auth_retried = True
+                acct.boot_cache = {}
+                try:
+                    await _refresh_boot_tokens(acct)
+                except Exception:
+                    raise err
+                continue
+
+            # شمارش واقعی: /edit با count=4 چهار عکس می‌سازد؛ قبلاً همیشه ۱ اضافه
+            # می‌شد و چرخشِ پیش‌دستانهٔ پروژه دیر اتفاق می‌افتاد.
+            n_images = max(1, len(result.get("image_urls") or []))
+            acct.image_count += n_images
+            acct.total_images += n_images
+            log.info(
+                "[%s] [GEN] تصویر %d/%d در پروژه‌ی %s",
+                acct.id, acct.image_count, MAX_IMAGES_PER_PROJECT, acct.project_id,
+            )
+            result["account_id"] = acct.id
+            result["project_id"] = acct.project_id
+            return result
+
+
+# ---------------------------------------------------------------------------
+# Chromium auto-install (روی هاست‌هایی که بیلد، مرورگر را نصب نکرده)
+# ---------------------------------------------------------------------------
+
+async def _run_playwright_cli(*args: str) -> int:
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "playwright", *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    out, _ = await proc.communicate()
+    for line in out.decode(errors="replace").splitlines():
+        if line.strip():
+            log.info("[playwright-cli] %s", line)
+    return proc.returncode or 0
+
+
+async def _launch_chromium(pw: Any, **kwargs: Any) -> Any:
+    """launch با خودترمیمی: نبودن باینری مرورگر یا کتابخانه‌های سیستمی را نصب و دوباره تلاش می‌کند."""
+    browser_installed = False
+    deps_installed = False
+    last_exc: Optional[Exception] = None
+    for _ in range(3):
+        try:
+            return await pw.chromium.launch(**kwargs)
+        except PlaywrightError as exc:
+            last_exc = exc
+            msg = str(exc)
+            missing_libs = "missing dependencies" in msg or "error while loading shared libraries" in msg
+            missing_binary = "Executable doesn't exist" in msg
+            if missing_binary and not browser_installed:
+                log.warning("⚠️ Chromium نصب نیست؛ در حال اجرای «playwright install chromium» (۱ تا ۲ دقیقه)...")
+                browser_installed = True
+                if await _run_playwright_cli("install", "chromium") != 0:
+                    break
+            elif missing_libs and not deps_installed:
+                log.warning("⚠️ کتابخانه‌های سیستمی ناقص است؛ در حال اجرای «playwright install-deps chromium»...")
+                deps_installed = True
+                if await _run_playwright_cli("install-deps", "chromium") != 0:
+                    log.error(
+                        "نصب کتابخانه‌های سیستمی خودکار ممکن نشد. باید در Build/Dockerfile هاست "
+                        "دستور «playwright install --with-deps chromium» اجرا شود."
+                    )
+                    break
+            else:
+                break
+    assert last_exc is not None
+    raise last_exc
+
+
+# ---------------------------------------------------------------------------
+# Lifespan
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    log.info("⚙️  در حال راه‌اندازی مرورگر Playwright...")
+
+    specs = discover_accounts()
+    if not specs:
+        raise RuntimeError(
+            f"هیچ فایل کوکی (cookies*.json) در {COOKIES_DIR} و هیچ COOKIES_JSON پیدا نشد."
+        )
+    state.accounts = [
+        Account(id=f"account_{i}", spec=spec, index=i - 1)
+        for i, spec in enumerate(specs, start=1)
+    ]
+    for acct in state.accounts:
+        log.info("اکانت %s ← stem=%s", acct.id, acct.spec.stem)
+
+    async with async_playwright() as pw:
+        state.browser = await _launch_chromium(
+            pw,
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-infobars",
+                "--disable-extensions",
+                "--disable-plugins-discovery",
+                "--disable-default-apps",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--password-store=basic",
+                "--use-mock-keychain",
+                # جلوگیری از جهش رم ناشی از رندرینگ گرافیکی (OOM kill)
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--mute-audio",
+            ],
+        )
+
+        try:
+            await asyncio.gather(
+                *(_startup_account(a, state.browser) for a in state.accounts)
+            )
+
+            n = len(state.accounts)
+            for acct in state.accounts:
+                # استگر: keepalive اکانت‌ها هم‌زمان نخورد
+                delay = KEEPALIVE_INTERVAL_S * (acct.index + 1) / n
+                acct.keepalive_task = asyncio.create_task(_keepalive_loop(acct, delay))
+                # برداشتِ ۳۰ثانیه‌ای کوکی‌ها (استگر جدا تا با keepalive تصادفی قفل نخورد)
+                acct.cookie_harvest_task = asyncio.create_task(
+                    _cookie_harvest_loop(acct, COOKIE_SYNC_INTERVAL_S * (acct.index + 1) / n)
+                )
+
+            usable = sum(1 for a in state.accounts if a.is_enabled())
+            log.info("🚀 سرویس آماده است — %d/%d اکانت فعال.", usable, n)
+            if FLOW_API_TOKEN:
+                log.info("🔒 توکن X-Flow-Token فعال است.")
+            yield
+        finally:
+            log.info("در حال خاموش کردن...")
+            tasks = [a.keepalive_task for a in state.accounts if a.keepalive_task]
+            tasks += [a.cookie_harvest_task for a in state.accounts if a.cookie_harvest_task]
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+            for acct in state.accounts:
+                await _teardown_account(acct)
+            if state.browser:
+                with suppress(Exception):
+                    await state.browser.close()
+                state.browser = None
+            log.info("مرورگر بسته شد.")
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
+
+app = FastAPI(
+    title="Google Flow Image Generation Service",
+    description="تولید تصویر از Google Flow — استخر چند اکانت، کاملاً داخل Playwright Chromium",
+    version="3.2.0",
+    lifespan=lifespan,
+)
+
+
+def _token_ok(request: Request) -> bool:
+    """توکن را constant-time مقایسه می‌کند؛ توکنِ خالی ⇒ فقط loopback."""
+    if FLOW_API_TOKEN:
+        return secrets.compare_digest(
+            request.headers.get("x-flow-token", "") or "", FLOW_API_TOKEN
+        )
+    client = request.client.host if request.client else ""
+    return client in ("127.0.0.1", "::1")
+
+
+def _require_token(request: Request) -> None:
+    """
+    اندپوینت‌های حساس: هدر X-Flow-Token لازم است (FLOW_API_TOKEN در env سرویس).
+    اگر توکن ست نشده باشد فقط از loopback پذیرفته می‌شود — سرویسِ بدونِ توکن روی
+    IP عمومی دیگر باز نیست (کوکی گوگل = دسترسی کامل اکانت).
+    """
+    if not _token_ok(request):
+        raise HTTPException(
+            status_code=401, detail="X-Flow-Token missing or invalid"
+        )
+
+
+# سقف بدنهٔ درخواست: قبل از هر پارس/decode رد می‌شود (base64 چند عکس به‌راحتی چند ده
+# مگابایت می‌شود؛ بدون سقف، رمِ کانتینر با یک درخواست بزرگ پر می‌شود).
+MAX_BODY_BYTES = int(
+    os.environ.get("FLOW_MAX_BODY_BYTES", str(EDIT_MAX_IMAGE_BYTES * 8 + 1024 * 1024))
+)
+
+
+@app.middleware("http")
+async def _body_size_cap(request: Request, call_next):
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            if int(length) > MAX_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"request body exceeds {MAX_BODY_BYTES} bytes"},
+                )
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
+    return await call_next(request)
+
+
+def _all_unavailable(failures: list[tuple[str, str, str]]) -> HTTPException:
+    if not failures:
+        return HTTPException(status_code=503, detail="هیچ اکانت فعالی در استخر نیست.")
+    all_quota = all(reason == "quota" for _, reason, _ in failures)
+    summary = "; ".join(f"{aid}:{reason}" for aid, reason, _ in failures)
+    return HTTPException(
+        status_code=429 if all_quota else 503,
+        detail=f"همه‌ی اکانت‌ها ناموفق/غیرفعال‌اند ({summary}).",
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /generate  — Round-Robin + failover
+# ---------------------------------------------------------------------------
+
+async def _acquire_account(tried: set[str]) -> Account | None:
+    """
+    اکانتِ آزاد را برمی‌دارد؛ اگر همهٔ فعال‌ها مشغول بود تا BUSY_WAIT_S برای آزاد شدنِ
+    یکی صبر می‌کند (backpressure — به‌جای انباشتِ بی‌سقف روی lock) و بعد مشغول‌ترینِ
+    باقی‌مانده را می‌دهد (صفِ کوتاه، حداقلِ harm).
+    """
+    deadline = time.monotonic() + BUSY_WAIT_S
+    while True:
+        acct = state.pick(tried)          # ترجیحِ آزاد (lock-aware)
+        if acct is None:
+            return None
+        if not acct.lock.locked():
+            return acct
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log.warning("همهٔ اکانت‌ها مشغول‌اند؛ درخواست روی صفِ کوتاه می‌رود (%s).", acct.id)
+            return acct
+        await asyncio.sleep(min(0.5, remaining))
+
+
+async def _dispatch(req: Any, pipeline: Any) -> dict[str, Any]:
+    """Round-Robin + failover + backpressure مشترک بین /generate و /edit."""
+    tried: set[str] = set()
+    failures: list[tuple[str, str, str]] = []
+    while True:
+        acct = await _acquire_account(tried)
+        if acct is None:
+            raise _all_unavailable(failures)
+        tried.add(acct.id)
+        try:
+            return await _generate_on(acct, req, pipeline)
+        except _AccountUnavailable as exc:
+            acct.disable(exc.reason, exc.cooldown_s, str(exc))
+            failures.append((acct.id, exc.reason, str(exc)))
+            log.warning("[%s] failover → اکانت بعدی (%s)", acct.id, exc.reason)
+
+
+@app.post(
+    "/generate",
+    summary="تولید تصویر از Google Flow (استخر اکانت)",
+    response_description="URL نهایی تصویر تولیدشده",
+    dependencies=[Depends(_require_token)],
+)
+async def generate_image(req: GenerateRequest) -> dict[str, Any]:
+    """
+    اکانت بعدیِ فعال به‌صورت Round-Robin انتخاب می‌شود. اگر سهمیه‌اش تمام شده باشد یا
+    نشستش باطل باشد، موقتاً غیرفعال می‌شود و همان درخواست فوراً روی اکانت بعدی اجرا می‌شود.
+    """
+    return await _dispatch(req, _run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
+
+
+# ---------------------------------------------------------------------------
+# POST /edit  — آپلود عکس + تولید با مرجع، Round-Robin + failover
+# ---------------------------------------------------------------------------
+
+async def _clean_b64(value: str, field_name: str) -> str:
+    """
+    پیشوند data: را برمی‌دارد، اعتبار base64 و سقف حجم را چک می‌کند.
+    سقف حجم قبل از decode چک می‌شود (طول رشته ⇒ اندازهٔ تقریبی) و decodeِ سنگین
+    در تردِ executor انجام می‌شود تا event loop بلاک نشود.
+    """
+    s = (value or "").strip()
+    if s.startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    s = "".join(s.split())
+    approx = int(len(s) * 3 / 4) + 1
+    if approx > EDIT_MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{field_name}: ~{approx} bytes > سقف {EDIT_MAX_IMAGE_BYTES}.",
+        )
+    try:
+        size = len(await asyncio.to_thread(base64.b64decode, s, True))
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"{field_name}: base64 معتبر نیست.") from exc
+    if size == 0:
+        raise HTTPException(status_code=400, detail=f"{field_name}: خالی است.")
+    if size > EDIT_MAX_IMAGE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{field_name}: {size} بایت > سقف {EDIT_MAX_IMAGE_BYTES}.",
+        )
+    return s
+
+
+@app.post(
+    "/edit",
+    summary="ویرایش تصویر در Google Flow (آپلود + referenceImageMediaIds)",
+    response_description="URL نهایی تصویر ویرایش‌شده",
+    dependencies=[Depends(_require_token)],
+)
+async def edit_image(req: EditRequest) -> dict[str, Any]:
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="پرامپت خالی است.")
+    req.image_b64 = await _clean_b64(req.image_b64, "image_b64")
+    req.extra_images_b64 = [
+        await _clean_b64(x, f"extra_images_b64[{i}]")
+        for i, x in enumerate(req.extra_images_b64[:EDIT_MAX_REFS])
+    ]
+    return await _dispatch(req, _run_edit_pipeline)
+
+
+# ---------------------------------------------------------------------------
+# GET /token  — فقط توکن reCAPTCHA (backward compat)
+# ---------------------------------------------------------------------------
+
+@app.get("/token", summary="دریافت توکن reCAPTCHA Enterprise", dependencies=[Depends(_require_token)])
+async def get_token() -> dict[str, Any]:
+    acct = state.pick(set())
+    if acct is None:
+        raise HTTPException(status_code=503, detail="هیچ اکانت فعالی در استخر نیست.")
+
+    async with acct.lock:
+        page = acct.page
+        if page is None or page.is_closed():
+            raise HTTPException(status_code=503, detail="صفحه مرورگر آماده نیست.")
+
+        if not _session_ok(page.url):
+            raise HTTPException(
+                status_code=401,
+                detail=f"کوکی‌ها منقضی شده. URL: {page.url}",
+            )
+
+        await _simulate_human_activity(page)
+
+        js_code = f"""
+        async () => {{
+            if (!window.grecaptcha || !window.grecaptcha.enterprise) {{
+                throw new Error("grecaptcha not loaded");
+            }}
+            return await window.grecaptcha.enterprise.execute(
+                '{SITE_KEY}',
+                {{ action: '{RECAPTCHA_ACTION}' }}
+            );
+        }}
+        """
+        try:
+            token = await asyncio.wait_for(
+                page.evaluate(js_code),
+                timeout=JS_TIMEOUT_MS / 1000,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Timeout reCAPTCHA.")
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+        if not token or not isinstance(token, str):
+            raise HTTPException(status_code=500, detail="توکن نامعتبر.")
+
+        log.info("[%s] ✅ توکن reCAPTCHA تولید شد (len=%d)", acct.id, len(token))
+        return {
+            "token": token,
+            "site_key": SITE_KEY,
+            "action": RECAPTCHA_ACTION,
+            "page_url": page.url,
+            "token_length": len(token),
+            "account_id": acct.id,
+        }
+
+
+# ---------------------------------------------------------------------------
+# GET /  و  GET /health
+# ---------------------------------------------------------------------------
+
+@app.get("/", summary="Root Health Check")
+async def root() -> dict[str, str]:
+    return {"status": "ok", "service": "google-flow-worker"}
+
+
+@app.get("/health", summary="بررسی وضعیت سرویس (جزئیات اکانت‌ها فقط با توکن)")
+async def health(request: Request) -> dict[str, Any]:
+    browser_ok = state.browser is not None and state.browser.is_connected()
+
+    accounts: list[dict[str, Any]] = []
+    for acct in state.accounts:
+        page = acct.page
+        page_ok = page is not None and not page.is_closed()
+        accounts.append(
+            {
+                "id": acct.id,
+                "stem": acct.spec.stem,
+                "enabled": acct.is_enabled(),
+                "disabled_reason": acct.disabled_reason or None,
+                "disabled_for_s": acct.disabled_for(),
+                "page_ready": page_ok,
+                "page_url": page.url if (page_ok and page is not None) else None,
+                "project_id": acct.project_id,
+                "images_in_project": acct.image_count,
+                "max_images_per_project": MAX_IMAGES_PER_PROJECT,
+                "total_images": acct.total_images,
+                "boot_tokens_cached": bool(acct.boot_cache.get("at")),
+                "last_error": acct.last_error or None,
+            }
+        )
+
+    usable = sum(1 for a in accounts if a["enabled"] and a["page_ready"])
+    if not browser_ok or usable == 0:
+        overall = "down"
+    elif usable < len(accounts):
+        overall = "degraded"
+    else:
+        overall = "ok"
+
+    base = {
+        "status": overall,
+        "browser_connected": browser_ok,
+        "accounts_total": len(accounts),
+        "accounts_usable": usable,
+    }
+    # بدون توکن فقط خلاصه: project_id و URL صفحه فاش نمی‌شود
+    if not _token_ok(request):
+        return base
+    return {**base, "accounts": accounts}
+
+
+# ---------------------------------------------------------------------------
+# POST /rotate  و  POST /reload  (account_id اختیاری؛ بدون آن → همه‌ی اکانت‌ها)
+# ---------------------------------------------------------------------------
+
+def _select_accounts(account_id: Optional[str]) -> list[Account]:
+    if account_id is None:
+        return list(state.accounts)
+    acct = state.get(account_id)
+    if acct is None:
+        raise HTTPException(status_code=404, detail=f"اکانت «{account_id}» وجود ندارد.")
+    return [acct]
+
+
+async def _rotate_one(acct: Account) -> dict[str, Any]:
+    async with acct.lock:
+        try:
+            new_id = await _rotate_project(acct, "درخواست دستی")
+            return {"account_id": acct.id, "status": "rotated", "project_id": new_id}
+        except Exception as exc:
+            return {"account_id": acct.id, "status": "error", "detail": str(exc)}
+
+
+async def _reload_one(acct: Account) -> dict[str, Any]:
+    async with acct.lock:
+        try:
+            await _open_session(acct)
+            return {
+                "account_id": acct.id,
+                "status": "reloaded",
+                "url": acct.page.url if acct.page else None,
+                "boot_refreshed": bool(acct.boot_cache.get("at")),
+            }
+        except _AccountUnavailable as exc:
+            acct.disable(exc.reason, exc.cooldown_s, str(exc))
+            return {"account_id": acct.id, "status": "error", "detail": str(exc)}
+        except Exception as exc:
+            return {"account_id": acct.id, "status": "error", "detail": f"خطا در reload: {exc}"}
+
+
+@app.post("/rotate", summary="چرخش دستی پروژه (یک اکانت یا همه)", dependencies=[Depends(_require_token)])
+async def rotate_project(account_id: Optional[str] = None) -> dict[str, Any]:
+    targets = _select_accounts(account_id)
+    results = await asyncio.gather(*(_rotate_one(a) for a in targets))
+    if account_id is not None and results[0]["status"] == "error":
+        raise HTTPException(status_code=502, detail=results[0]["detail"])
+    return {"results": list(results)}
+
+
+@app.post("/reload", summary="بارگذاری مجدد صفحه Google Flow (یک اکانت یا همه)", dependencies=[Depends(_require_token)])
+async def reload_page(account_id: Optional[str] = None) -> dict[str, Any]:
+    targets = _select_accounts(account_id)
+    results = await asyncio.gather(*(_reload_one(a) for a in targets))
+    if account_id is not None and results[0]["status"] == "error":
+        raise HTTPException(status_code=500, detail=results[0]["detail"])
+    return {"results": list(results)}
+
+
+@app.get("/debug/page", summary="وضعیت DOM صفحه‌ی اکانت (loopback یا FLOW_DEBUG_KEY)")
+async def debug_page(
+    request: Request, key: str = "", account_id: Optional[str] = None, shot: bool = False
+) -> Any:
+    # پیش‌فرض روشن: بدون FLOW_DEBUG_KEY فقط از داخل کانتینر (loopback) قابل دسترسی است؛
+    # با FLOW_DEBUG_KEY از بیرون هم با ?key=... کار می‌کند.
+    client = request.client.host if request.client else ""
+    local_ok = not DEBUG_KEY and client in ("127.0.0.1", "::1")
+    if not local_ok and not (DEBUG_KEY and secrets.compare_digest(key, DEBUG_KEY)):
+        raise HTTPException(status_code=404, detail="Not Found")
+    targets = _select_accounts(account_id)
+    if not targets:
+        raise HTTPException(status_code=503, detail="اکانتی نیست.")
+    acct = targets[0]
+    page = acct.page
+    if page is None or page.is_closed():
+        raise HTTPException(status_code=503, detail="صفحه بسته است.")
+    if shot:
+        png = await page.screenshot(type="png", full_page=False)
+        return Response(content=png, media_type="image/png")
+
+    async def _safe(coro: Any) -> Any:
+        try:
+            return await asyncio.wait_for(coro, timeout=10)
+        except Exception as exc:  # دیباگ: هیچ‌وقت 500 نده، خطا را در JSON بنویس
+            return {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+    dom = await _safe(page.evaluate(
+        """() => ({
+            readyState: document.readyState,
+            htmlLen: document.documentElement.outerHTML.length,
+            bodyChildren: document.body ? document.body.children.length : -1,
+            bodyHtml: (document.body ? document.body.innerHTML : '').slice(0, 600),
+            ua: navigator.userAgent,
+            webdriver: String(navigator.webdriver),
+        })"""
+    ))
+    return {
+        "account_id": acct.id,
+        "url": page.url,
+        "title": await _safe(page.title()),
+        "dom": dom,
+        "events": _PAGE_EVENTS.get(acct.id, []),
+    }
+
+
+@app.get("/cookies", summary="کوکی‌های زندهٔ تازهٔ اکانت‌ها (X-Flow-Token یا loopback)", dependencies=[Depends(_require_token)])
+async def export_cookies(request: Request, account_id: Optional[str] = "") -> Any:
+    """
+    کوکی‌های تازه (چرخانده‌شده) را JSON برمی‌گرداند تا از بیرون هم قابل برداشت باشد
+    (مثلاً پنل ربات). احراز فقط با هدر X-Flow-Token (constant-time) یا loopback —
+    توکن از query string پذیرفته نمی‌شود تا در URL/لاگ/پروکسی ننشیند.
+    """
+    out: dict[str, Any] = {}
+    for acct in state.accounts:
+        if account_id and acct.id != account_id:
+            continue
+        page = acct.page
+        try:
+            if page is None or page.is_closed() or not _session_ok(page.url):
+                out[acct.id] = {"ok": False, "reason": "session not valid"}
+                continue
+            cookies = await page.context.cookies()
+            out[acct.id] = {
+                "ok": True,
+                "stem": acct.spec.stem,
+                "count": len(cookies),
+                "url": page.url,
+                "cookies": cookies,
+            }
+        except Exception as exc:
+            out[acct.id] = {"ok": False, "reason": str(exc)[:200]}
+    return {"accounts": out}
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "8000")),
+        log_level="info",
+        reload=False,
+    )
