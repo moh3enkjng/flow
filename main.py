@@ -683,6 +683,19 @@ def _project_url(acct: Account, pid: str | None = None) -> str:
     return f"{FLOW_ORIGIN}/project/{target}" if target else FLOW_ORIGIN
 
 
+# صفحهٔ پروژهٔ Flow مدام درخواست می‌زند و روی سرور کند (Render رایگان) هیچ‌وقت به networkidle
+# نمی‌رسد؛ goto(wait_until="networkidle") بعد از ۶۰ثانیه می‌ترکید و اکانت با «init» غیرفعال می‌شد.
+# اینجا فقط به domcontentloaded سخت‌گیریم و networkidle فقط «تا جایی که شد» (بدون خطا) صبر می‌شود.
+NAV_TIMEOUT_MS = int(os.environ.get("FLOW_NAV_TIMEOUT_MS", "90000"))
+NAV_IDLE_MS = int(os.environ.get("FLOW_NAV_IDLE_MS", "20000"))
+
+
+async def _goto_settled(page: Page, url: str, timeout: int | None = None) -> None:
+    await page.goto(url, wait_until="domcontentloaded", timeout=timeout or NAV_TIMEOUT_MS)
+    with suppress(PlaywrightTimeout):
+        await page.wait_for_load_state("networkidle", timeout=NAV_IDLE_MS)
+
+
 def _session_ok(url: str) -> bool:
     low = url.lower()
     return not ("/about" in low or "accounts.google.com" in low or "signin" in low)
@@ -924,7 +937,7 @@ async def _refresh_boot_tokens(acct: Account) -> dict[str, str]:
 
     if not m_at:
         log.warning("[%s] [BOOT] SNlM0e پیدا نشد، در حال ریلود صفحه...", acct.id)
-        await page.goto(_project_url(acct), wait_until="networkidle", timeout=60_000)
+        await _goto_settled(page, _project_url(acct))
         await _simulate_human_activity(page)
         html = await page.content()
         m_at = re.search(r'"SNlM0e"\s*:\s*"([^"]+)"', html)
@@ -984,7 +997,7 @@ async def _rotate_project(acct: Account, reason: str) -> str:
             log.info("[%s] [ROTATE] کلیک سریع به پروژه‌ی جدید نرسید (%s)؛ مسیر صفحه‌ی خانه", acct.id, exc)
 
         if not created:
-            await page.goto(FLOW_ORIGIN, wait_until="networkidle", timeout=30_000)
+            await _goto_settled(page, FLOW_ORIGIN, timeout=60_000)
             if not _session_ok(page.url):
                 raise _AuthError(f"نشست منقضی: {page.url}")
             await _simulate_human_activity(page)
@@ -997,7 +1010,8 @@ async def _rotate_project(acct: Account, reason: str) -> str:
             await btn.first.click(timeout=10_000)
             await page.wait_for_url(_is_new_project, timeout=ROTATE_TIMEOUT_MS)
 
-        await page.wait_for_load_state("networkidle", timeout=15_000)
+        with suppress(PlaywrightTimeout):
+            await page.wait_for_load_state("networkidle", timeout=15_000)
         found = PROJECT_ID_RE.search(page.url)
         if not found:
             raise RuntimeError(f"project_id در URL نیست: {page.url}")
@@ -1018,7 +1032,7 @@ async def _rotate_project(acct: Account, reason: str) -> str:
         acct.project_id = old_id
         if old_id:
             with suppress(Exception):
-                await page.goto(_project_url(acct, old_id), wait_until="networkidle", timeout=30_000)
+                await _goto_settled(page, _project_url(acct, old_id), timeout=60_000)
         raise RuntimeError(f"rotate ناموفق: {exc}") from exc
 
 
@@ -1035,7 +1049,7 @@ async def _open_session(acct: Account) -> None:
     if page is None or page.is_closed():
         raise _AccountDown("صفحه بسته است.")
 
-    await page.goto(_project_url(acct), wait_until="networkidle", timeout=60_000)
+    await _goto_settled(page, _project_url(acct))
     if acct.project_id:
         await page.wait_for_timeout(PROJECT_SETTLE_MS)
     if not _session_ok(page.url):
@@ -1264,7 +1278,10 @@ async def _keepalive_loop(acct: Account, first_delay: float) -> None:
                 log.warning("[%s] [KEEPALIVE] خطا: %s", acct.id, exc)
             finally:
                 acct.lock.release()
-        await asyncio.sleep(KEEPALIVE_INTERVAL_S * random.uniform(0.75, 1.35))
+        if acct.disabled_reason in ("init", "page"):
+            await asyncio.sleep(random.uniform(90.0, 150.0))   # هنوز بالا نیامده: تلاش مجدد سریع‌تر
+        else:
+            await asyncio.sleep(KEEPALIVE_INTERVAL_S * random.uniform(0.75, 1.35))
 
 
 async def _cookie_harvest_loop(acct: Account, first_delay: float) -> None:
@@ -1650,7 +1667,7 @@ async def _ensure_project_page(acct: Account, page: Page) -> None:
     if pid and pid in page.url and _session_ok(page.url):
         return
     try:
-        await page.goto(_project_url(acct), wait_until="networkidle", timeout=60_000)
+        await _goto_settled(page, _project_url(acct))
     except PlaywrightError as exc:
         raise _AccountDown(f"navigation failed: {exc}") from exc
     if pid:
@@ -2390,6 +2407,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             for acct in state.accounts:
                 # استگر: keepalive اکانت‌ها هم‌زمان نخورد
                 delay = KEEPALIVE_INTERVAL_S * (acct.index + 1) / n
+                if not acct.is_enabled():
+                    delay = min(delay, 45.0)   # init ناموفق → ~۴۵ثانیه بعد دوباره امتحان کن
                 acct.keepalive_task = asyncio.create_task(_keepalive_loop(acct, delay))
                 # برداشتِ ۳۰ثانیه‌ای کوکی‌ها (استگر جدا تا با keepalive تصادفی قفل نخورد)
                 acct.cookie_harvest_task = asyncio.create_task(

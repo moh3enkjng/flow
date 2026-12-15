@@ -1,19 +1,22 @@
-# Google Flow image service (main.py) — Python 3.11+
+# reCAPTCHA Enterprise Token Microservice
+# Python 3.11+
 
-# Web framework + ASGI server
+# وب فریم‌ورک
 fastapi>=0.111.0
+
+# ASGI server
 uvicorn[standard]>=0.29.0
 
-# Request/response models (also pulled in by fastapi; pinned loosely on purpose)
-pydantic>=2.0
-
-# Browser automation
-# ⚠️ Must match the Docker image tag exactly:
-#    mcr.microsoft.com/playwright/python:v1.49.0-noble
+# Playwright (async API)
+# ⚠️ نسخه باید دقیقاً با تگ ایمیج Dockerfile یکی باشد (mcr.microsoft.com/playwright/python:v1.49.0-noble)
+# چون هر نسخه‌ی playwright فقط با یک build مشخص از Chromium کار می‌کند.
+# اگر خواستی آپدیت کنی، هر دو جا (این فایل + FROM در Dockerfile) را با هم عوض کن.
 playwright==1.49.0
 
-# Anti-automation fingerprint patches (stealth_async API exists only in 1.x)
+# Stealth: حذف اثر انگشت اتوماسیون (navigator.webdriver و ...) از page
+# ⚠️ روی 1.0.6 پین شده چون API ‏`stealth_async(page)` فقط در سری 1.x هست؛ در 2.x حذف شده.
 playwright-stealth==1.0.6
 
-# playwright-stealth imports pkg_resources, which needs setuptools (<81)
+# playwright-stealth 1.0.6 باید pkg_resources را import کند؛ در پایتون 3.12 دیگر setuptools پیش‌فرض نصب نیست.
+# پین <81: pkg_resources در نسخه‌های جدیدتر setuptools حذف/منسوخ می‌شود.
 setuptools<81
