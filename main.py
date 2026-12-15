@@ -555,9 +555,42 @@ def _read_text(path: str) -> str:
         return f.read().strip()
 
 
+# ⚠️ باگِ «کوکی بعد از هر دیپلوی می‌پرد»: قبلاً برنده‌ی base/live با مقایسهٔ mtime تعیین می‌شد.
+# بعد از هر دیپلوی (git clone / COPY / unzip) mtimeِ cookies.json = زمانِ دیپلوی می‌شود، پس
+# «پایه از live جدیدتر است» و کوکیِ قدیمیِ صادرشده (که گوگل چرخانده و باطل کرده) همیشه روی
+# live تازه برنده می‌شد. حالا: هشِ محتوای فایل پایه‌ای که آخرین بار «پذیرفته‌ایم» کنار live
+# نگه داشته می‌شود؛ پایه فقط وقتی برنده است که محتوایش واقعاً عوض شده باشد (کوکی تازه گذاشته‌ای).
+_PENDING_BASE_SHA: dict[str, str] = {}   # stem → هشی که بعد از اولین ذخیرهٔ موفقِ live تثبیت می‌شود
+_COOKIE_SOURCE: dict[str, str] = {}      # tag(account_id) → live|base|env (برای /debug/info)
+
+
+def _base_sha_path(spec: AccountSpec) -> str:
+    return os.path.join(os.path.dirname(spec.live_path), f"{spec.stem}.basesha")
+
+
+def _sha_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _commit_base_sha(spec: AccountSpec) -> None:
+    """بعد از اولین ذخیرهٔ موفقِ live: «این پایه مصرف شد؛ از این به بعد live برنده است»."""
+    sha = _PENDING_BASE_SHA.pop(spec.stem, None)
+    if not sha:
+        return
+    try:
+        path = _base_sha_path(spec)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(sha)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("ذخیرهٔ هشِ پایهٔ کوکی (%s) ناموفق: %s", spec.stem, exc)
+
+
 def _load_account_cookies(spec: AccountSpec, tag: str) -> list[dict[str, Any]]:
     """
-    اولویت: live (اگر از پایه جدیدتر یا پایه نباشد) ← پایه ← COOKIES_JSON.
+    اولویت: live (اگر پایه تغییر نکرده باشد یا پایه نباشد) ← پایه ← COOKIES_JSON.
+    «پایه تغییر کرده» = هشِ محتوایش با هشِ ثبت‌شده در {stem}.basesha فرق دارد (نه mtime).
     فایلی که خراب باشد رد می‌شود و منبع بعدی امتحان می‌شود.
     """
     sources: list[tuple[str, str | None]] = []
@@ -565,11 +598,27 @@ def _load_account_cookies(spec: AccountSpec, tag: str) -> list[dict[str, Any]]:
     live_ok = (not COOKIES_FORCE_ENV) and os.path.isfile(spec.live_path)
     base_ok = spec.base_path is not None and os.path.isfile(spec.base_path)
 
+    base_sha = ""
+    if base_ok and spec.base_path is not None:
+        with suppress(OSError):
+            base_sha = _sha_text(_read_text(spec.base_path))
+
     if live_ok and base_ok and spec.base_path is not None:
-        base_newer = os.path.getmtime(spec.base_path) > os.path.getmtime(spec.live_path)
+        seen = ""
+        with suppress(OSError):
+            seen = _read_text(_base_sha_path(spec))
+        if seen:
+            base_newer = bool(base_sha) and seen != base_sha
+        else:
+            # deployِ قبل از این نسخه (sidecar نداریم): یک‌بار با منطق قدیمی تصمیم بگیر
+            base_newer = os.path.getmtime(spec.base_path) > os.path.getmtime(spec.live_path)
         order = ["base", "live"] if base_newer else ["live", "base"]
+        log.info("[%s] کوکی: پایه %s → اول «%s»", tag, "تغییر کرده/تازه است" if base_newer else "همان قبلی است", order[0])
     else:
         order = [k for k, ok in (("live", live_ok), ("base", base_ok)) if ok]
+
+    if base_sha:
+        _PENDING_BASE_SHA[spec.stem] = base_sha
 
     for kind in order:
         path = spec.live_path if kind == "live" else spec.base_path
@@ -584,6 +633,7 @@ def _load_account_cookies(spec: AccountSpec, tag: str) -> list[dict[str, Any]]:
                 continue
             cookies = _parse_cookie_json(raw)
             log.info("[%s] کوکی‌ها از منبع «%s» خوانده شد (%d)", tag, kind, len(cookies))
+            _COOKIE_SOURCE[tag] = kind
             return cookies
         except (OSError, RuntimeError) as exc:
             log.warning("[%s] منبع «%s» رد شد: %s", tag, kind, exc)
@@ -850,14 +900,24 @@ async def inject_cookies(
     return ok, fail
 
 
-async def _save_live_cookies(acct: Account) -> None:
+def _session_dead_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "/about" in low or "signin" in low or "servicelogin" in low
+
+
+async def _save_live_cookies(acct: Account, force: bool = False) -> None:
     """
     کوکی‌های تمدیدشده‌ی این اکانت را در فایل live خودش می‌نویسد.
     فقط وقتی نشست معتبر است و مجموعه تغییر کرده؛ نوشتن اتمیک با مجوز 0600.
+    force=True (فقط هنگام خاموشی): اگر وسطِ چرخشِ RotateCookiesPage هستیم (URL = accounts.google.com)
+    هم ذخیره کن — وگرنه تازه‌ترین کوکی در دیپلوی گم می‌شد؛ صفحهٔ signin/about همچنان رد می‌شود.
     """
     page = acct.page
     try:
-        if page is None or page.is_closed() or not _session_ok(page.url):
+        if page is None or page.is_closed():
+            return
+        dead = _session_dead_url(page.url) if force else (not _session_ok(page.url))
+        if dead:
             return  # نشست پریده — فایل سالم را با کوکی‌های logged-out بازنویسی نکن
         cookies = await page.context.cookies()
         if not cookies:
@@ -885,6 +945,7 @@ async def _save_live_cookies(acct: Account) -> None:
             raise
 
         acct.cookie_sig = sig
+        _commit_base_sha(acct.spec)
         log.info("[%s] [COOKIE-SYNC] ✅ %d کوکی در %s ذخیره شد.", acct.id, len(cookies), os.path.basename(path))
     except Exception as exc:
         log.warning("[%s] [COOKIE-SYNC] خطا در ذخیره کوکی‌ها: %s", acct.id, exc)
@@ -1241,7 +1302,7 @@ async def _teardown_account(acct: Account) -> None:
     acct._cookie_sync_task = None
     if acct.page is not None and not acct.page.is_closed():
         with suppress(Exception):
-            await _save_live_cookies(acct)   # آخرین کوکی سالم قبل از بسته‌شدن
+            await _save_live_cookies(acct, force=True)   # آخرین کوکی سالم قبل از بسته‌شدن
         with suppress(Exception):
             await acct.page.close()
     acct.page = None
@@ -1265,7 +1326,10 @@ async def _init_account(acct: Account, browser: Browser) -> None:
     _attach_debug_listeners(acct)
     _attach_cookie_watcher(acct)
     if not STEALTH_ON:
-        log.warning("[%s] FLOW_STEALTH=0 → هیچ stealth/init-scriptی اعمال نمی‌شود (حالت عیب‌یابی).", acct.id)
+        log.warning(
+            "[%s] FLOW_STEALTH=0 → هیچ stealth/init-scriptی اعمال نمی‌شود (حالت عیب‌یابی). "
+            "⚠️ reCAPTCHA Enterprise روی Flow ممکن است در این حالت امتیاز پایین بدهد و ایجنت «Something went wrong» برگرداند؛ "
+            "اگر برای عیب‌یابیِ صفحهٔ سیاه نیست، متغیر FLOW_STEALTH را حذف کن.", acct.id)
     else:
         # playwright-stealth==1.0.6 (API: stealth_async). init-script روی page ثبت می‌شود و با
         # هر goto/reload keepalive دوباره اجرا می‌شود؛ باید قبل از اولین ناوبری صدا زده شود.
@@ -1955,6 +2019,44 @@ _LH3_IMG_RE = re.compile(
 #   ۱) شنود پاسخ flowCreationAgent و iFxMud بدون نیاز به Z9cAtf (فیلتر با پرامپت + زمان)
 #   ۲) fallback روی DOM: عکس‌های جدیدِ صفحه نسبت به baseline قبل از submit
 AGENT_URL_FRAG = "flowCreationAgent"
+# خطای خودِ UI چت‌ایجنت: «Something went wrong. Please try again.» + دکمهٔ «Try again».
+# قبلاً این حالت دیده نمی‌شد و سرویس ۶۰ثانیه الکی منتظر می‌ماند (submitted=False ids=0 agent=True) و
+# چتِ خراب‌شده هم برای درخواست بعدی روی صفحه می‌ماند. حالا: تشخیص سریع (هر DOM_POLL_S) →
+# تا FLOW_UI_ERROR_RETRIES بار کلیک روی «Try again» → اگر نشد _BuggedProject → پروژه/چتِ جدید + یک تلاش مجدد.
+UI_ERROR_PATTERN = os.environ.get("FLOW_UI_ERROR_PATTERN", r"something went wrong").strip()
+UI_ERROR_RETRIES = int(os.environ.get("FLOW_UI_ERROR_RETRIES", "1"))
+_TRY_AGAIN_RE = re.compile(r"^\s*try again\s*$", re.IGNORECASE)
+_UI_ERR_JS = """(src) => {
+  const t = document.body ? document.body.innerText : '';
+  let n = 0, last = -1;
+  try { for (const m of t.matchAll(new RegExp(src, 'gi'))) { n++; last = m.index; } } catch (e) {}
+  const snip = last >= 0 ? t.slice(Math.max(0, last - 40), last + 110).replace(/\\s+/g, ' ').trim() : '';
+  return [n, snip];
+}"""
+
+
+async def _ui_error_probe(page: Page) -> tuple[int, str]:
+    """(تعداد دفعات نمایش خطای UI در متن صفحه، تکه‌ای از آخرین مورد). هرگز خطا نمی‌دهد."""
+    if not UI_ERROR_PATTERN:
+        return 0, ""
+    try:
+        n, snip = await asyncio.wait_for(page.evaluate(_UI_ERR_JS, UI_ERROR_PATTERN), timeout=3)
+        return int(n), str(snip)
+    except Exception:  # noqa: BLE001
+        return 0, ""
+
+
+async def _click_try_again(page: Page) -> bool:
+    try:
+        btn = page.get_by_role("button", name=_TRY_AGAIN_RE).last
+        if await btn.count() == 0:
+            return False
+        await asyncio.sleep(random.uniform(0.6, 1.4))
+        await btn.click(timeout=3_000)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[GEN-UI] کلیک روی «Try again» ناموفق: %s", str(exc)[:140])
+        return False
 DOM_POLL_S = float(os.environ.get("FLOW_DOM_POLL_S", "2"))
 DOM_SETTLE_S = float(os.environ.get("FLOW_DOM_SETTLE_S", "8"))     # بعد از آخرین عکسِ جدید
 DOM_MAX_IMAGES = int(os.environ.get("FLOW_DOM_MAX_IMAGES", "4"))
@@ -2056,6 +2158,9 @@ class _GenTracker:
         self.submit_t0 = self.wall_t0           # قبل از submit دوباره ست می‌شود
         self.loose = False                     # ids از iFxMud (نه Z9cAtf) آمده‌اند → همیشه با settle ببند
         self.agent_seen = False
+        self.err_baseline = 0                  # تعداد خطای UIِ قدیمیِ روی صفحه قبل از submit
+        self.ui_errors = 0                     # چند بار خطای تازهٔ UI دیدیم
+        self.agent_bodies: list[str] = []      # ابتدای بدنهٔ پاسخ‌های flowCreationAgent (عیب‌یابی)
         self.req_seen: list[str] = []          # مسیر درخواست‌های xhr/fetch بعد از submit (عیب‌یابی)
         self.dom_baseline: set[str] = set()
         self.dom_urls: list[str] = []
@@ -2065,7 +2170,8 @@ class _GenTracker:
     def summary(self) -> str:
         return (
             f"submitted={bool(self.ids)} ids={len(self.ids)} done={len(self.urls)} "
-            f"statuses={self.statuses} agent={self.agent_seen} dom_new={len(self.dom_urls)}"
+            f"statuses={self.statuses} agent={self.agent_seen} dom_new={len(self.dom_urls)} "
+            f"ui_err={self.ui_errors}"
         )
 
     # --- fallback مبتنی بر DOM / ایجنت ------------------------------------------
@@ -2095,6 +2201,10 @@ class _GenTracker:
                 await asyncio.sleep(DOM_POLL_S)
                 if page.is_closed():
                     return
+                if not self.ids and not self.dom_urls:
+                    await self._check_ui_error(page)
+                    if self.fut.done():
+                        return
                 if self.ids:
                     continue
                 self._dom_add(await _dom_image_urls(page), "DOM")
@@ -2103,12 +2213,40 @@ class _GenTracker:
         except Exception as exc:  # noqa: BLE001 — fallback نباید سرویس را بیندازد
             log.warning("[%s] [GEN-UI] dom watch error: %s", self.acct_id, exc)
 
+    async def _check_ui_error(self, page: Page) -> None:
+        n, snip = await _ui_error_probe(page)
+        if n < self.err_baseline:          # خطای قدیمی از صفحه رفت (مثلاً بعد از «Try again»)
+            self.err_baseline = n
+            return
+        if n == self.err_baseline:
+            return
+        self.ui_errors += 1
+        self.err_baseline = n
+        log.warning("[%s] [GEN-UI] خطای UI Flow (#%d): %r | agent_bodies=%s",
+                    self.acct_id, self.ui_errors, snip, self.agent_bodies[-4:])
+        if self.ui_errors <= UI_ERROR_RETRIES and await _click_try_again(page):
+            log.info("[%s] [GEN-UI] روی «Try again» کلیک شد.", self.acct_id)
+            # تا ۴ثانیه صبر کن بنرِ قدیمی برود؛ baseline همان لحظه پایین می‌آید تا خطای تازه‌ی بعدی
+            # (که ممکن است همین‌قدر زود برسد) «جدید» حساب شود و در baseline جذب نشود.
+            for _ in range(8):
+                await asyncio.sleep(0.5)
+                c = (await _ui_error_probe(page))[0]
+                if c < n:
+                    n = c
+                    break
+            self.err_baseline = n
+            return
+        self._finish("err", _BuggedProject(f"ui-error x{self.ui_errors}: {snip[:120]}"))
+
     async def _on_agent(self, resp: PlaywrightResponse) -> None:
         try:
             text = await asyncio.wait_for(resp.text(), timeout=UI_GEN_TIMEOUT_MS / 1000)
         except (asyncio.TimeoutError, PlaywrightError):
             return
-        log.info("[%s] [GEN-UI] flowCreationAgent status=%d len=%d", self.acct_id, resp.status, len(text))
+        _snip = " ".join(text[:140].split())
+        self.agent_bodies.append(f"{resp.request.method} {resp.status} len={len(text)} {_snip}"[:200])
+        del self.agent_bodies[:-8]
+        log.info("[%s] [GEN-UI] flowCreationAgent status=%d len=%d body=%r", self.acct_id, resp.status, len(text), _snip[:100])
         if resp.status == 429:
             return self._finish("err", _QuotaError("HTTP 429 from Flow agent"))
         if resp.status in (401, 403):
@@ -2348,6 +2486,14 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         )
 
     await _ensure_project_page(acct, page)
+    # خطای قدیمیِ UI (از تلاش قبلی) روی صفحه مانده؟ چتِ خراب‌شده را با ریلود تازه کن تا پرامپتِ جدید
+    # روی نشستِ مرده نرود. اگر تولیدِ دیگری در پس‌زمینه است (late-result) ریلود نمی‌کنیم.
+    _stale, _stale_txt = await _ui_error_probe(page)
+    if _stale and not _PENDING_GENS:
+        log.warning("[%s] [GEN-UI] خطای قدیمی UI روی صفحه است (%r) → ریلود برای شروع تمیز", acct.id, _stale_txt[:80])
+        with suppress(PlaywrightError):
+            await _goto_settled(page, _project_url(acct))
+            await page.wait_for_timeout(PROJECT_SETTLE_MS)
     await _simulate_human_activity(page)
 
     loop = asyncio.get_running_loop()
@@ -2364,6 +2510,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     resp: Optional[PlaywrightResponse] = None
     trk: Optional[tuple[str, Any]] = None
     try:
+        tracker.err_baseline = (await _ui_error_probe(page))[0]
         tracker.start_dom_watch(page, set(await _dom_image_urls(page)))
         tracker.submit_t0 = time.time()
         await _submit_prompt(page, prompt, acct.id)
@@ -2389,6 +2536,8 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
                 "summary": tracker.summary(),
                 "imgs_on_page": _probe,
                 "reqs_after_submit": tracker.req_seen[-14:],
+                "agent_bodies": tracker.agent_bodies[-6:],
+                "ui_errors": tracker.ui_errors,
                 "prompt_field": _PROMPT_FIELD_SEEN.get(acct.id),
                 "recent_logs": _recent_logs(15),
             }
@@ -2417,6 +2566,14 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     if resp is None:
         kind, payload = trk  # type: ignore[misc]
         if kind == "err":
+            _LAST_GEN_DIAG[acct.id] = {
+                "at": time.strftime("%H:%M:%S"),
+                "summary": tracker.summary(),
+                "error": f"{type(payload).__name__}: {payload}"[:240],
+                "agent_bodies": tracker.agent_bodies[-6:],
+                "reqs_after_submit": tracker.req_seen[-14:],
+                "prompt_field": _PROMPT_FIELD_SEEN.get(acct.id),
+            }
             raise payload
         urls: list[str] = payload
         log.info("[%s] [GEN-UI] %d عکس از iFxMud: %s", acct.id, len(urls), urls[0][:80])
@@ -2812,7 +2969,7 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
                 if bugged_retried:
                     raise HTTPException(
                         status_code=502,
-                        detail="پاسخ باگ‌خورده حتی روی پروژه‌ی جدید.",
+                        detail=f"پاسخ باگ‌خورده حتی روی پروژه‌ی جدید ({bug}).",
                     )
                 bugged_retried = True
                 try:
@@ -2899,6 +3056,56 @@ async def _launch_chromium(pw: Any, **kwargs: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Storage self-check — آیا LIVE_DIR بین دیپلوی/ری‌استارت واقعاً می‌ماند؟
+# ---------------------------------------------------------------------------
+_STORAGE_INFO: dict[str, Any] = {}
+
+
+def _storage_boot_check() -> None:
+    """یک فایل marker در LIVE_DIR نگه می‌دارد و شمارندهٔ بوت را بالا می‌برد.
+    اگر بعد از هر دیپلوی boot_count دوباره ۱ شد، یعنی دیسک موقتی است و کوکیِ چرخیده
+    (و fp/project) هر بار گم می‌شود → LIVE_COOKIES_DIR را روی volume دائمی بگذار.
+    نتیجه در لاگ (WARNING → پیوی ربات) و در /debug/info و /health(با توکن) می‌آید."""
+    marker = os.path.join(LIVE_DIR, ".boot_marker.json")
+    prev: Any = None
+    try:
+        with open(marker, encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, ValueError):
+        prev = None
+    prev_ok = isinstance(prev, dict)
+    count = int(prev.get("count", 0)) + 1 if prev_ok else 1
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    _STORAGE_INFO.update({
+        "live_dir": LIVE_DIR,
+        "live_dir_from_env": bool(os.environ.get("LIVE_COOKIES_DIR")),
+        "boot_count": count,
+        "previous_boot": prev.get("at") if prev_ok else None,
+        "persistent": bool(prev_ok),
+    })
+    try:
+        tmp = marker + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"count": count, "at": now}, f)
+        os.replace(tmp, marker)
+    except OSError as exc:
+        _STORAGE_INFO["persistent"] = False
+        log.warning("[STORAGE] نوشتن در LIVE_DIR (%s) ممکن نیست: %s", LIVE_DIR, exc)
+        return
+    if prev_ok:
+        log.info("[STORAGE] ✅ LIVE_DIR=%s ماندگار است (بوت #%d، بوت قبلی %s).", LIVE_DIR, count, prev.get("at"))
+    else:
+        log.warning(
+            "[STORAGE] marker قبلی در %s نبود: یا اولین اجراست یا این مسیر با دیپلوی/ری‌استارت پاک می‌شود "
+            "(در این صورت کوکی‌های چرخیده‌شده، fp و project هر بار گم می‌شوند و نشست منقضی می‌شود). "
+            "اگر بعد از ری‌استارتِ بعدی هم همین پیام آمد → LIVE_COOKIES_DIR را روی volume دائمی بگذار "
+            "(مثلاً /data/flow_live).", LIVE_DIR,
+        )
+    if not os.environ.get("LIVE_COOKIES_DIR"):
+        log.warning("[STORAGE] LIVE_COOKIES_DIR ست نشده؛ پیش‌فرض (%s) معمولاً روی volume نیست.", LIVE_DIR)
+
+
+# ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
@@ -2911,6 +3118,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         raise RuntimeError(
             f"هیچ فایل کوکی (cookies*.json) در {COOKIES_DIR} و هیچ COOKIES_JSON پیدا نشد."
         )
+    _storage_boot_check()
     state.accounts = [
         Account(id=f"account_{i}", spec=spec, index=i - 1)
         for i, spec in enumerate(specs, start=1)
@@ -3344,6 +3552,7 @@ async def health(request: Request) -> dict[str, Any]:
                 "total_images": acct.total_images,
                 "boot_tokens_cached": bool(acct.boot_cache.get("at")),
                 "last_error": acct.last_error or None,
+                "cookie_source": _COOKIE_SOURCE.get(acct.id),
             }
         )
 
@@ -3364,7 +3573,7 @@ async def health(request: Request) -> dict[str, Any]:
     # بدون توکن فقط خلاصه: project_id و URL صفحه فاش نمی‌شود
     if not _token_ok(request):
         return base
-    return {**base, "accounts": accounts}
+    return {**base, "storage": _STORAGE_INFO, "accounts": accounts}
 
 
 # ---------------------------------------------------------------------------
@@ -3471,6 +3680,9 @@ async def debug_info(account_id: Optional[str] = None) -> Any:
         "disabled_reason": acct.disabled_reason or None,
         "sw_raster": SW_RASTER_ON,
         "last_gen": _LAST_GEN_DIAG.get(acct.id),
+        "stealth": STEALTH_ON,
+        "cookie_source": _COOKIE_SOURCE.get(acct.id),
+        "storage": _STORAGE_INFO,
         "dom": dom,
         "events": [e for e in _PAGE_EVENTS.get(acct.id, [])
                    if "gstatic.com/_/mss" not in e and "google-analytics" not in e][-6:],
