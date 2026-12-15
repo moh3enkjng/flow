@@ -560,6 +560,24 @@ CREATE TABLE IF NOT EXISTS flow_kv (
 """
 
 
+_KV_PENDING: "set[asyncio.Task[Any]]" = set()   # pushهای در حال انجام (قبل از بستن pool باید تمام شوند)
+_KV_FAILED: set[str] = set()                     # مسیرهایی که push‌شان شکست خورده و باید دوباره امتحان شوند
+
+
+def _kv_clean_dsn(dsn: str) -> str:
+    """DSN را برای asyncpg سازگار می‌کند.
+    Neon معمولاً «?sslmode=require&channel_binding=require» می‌دهد؛ asyncpg پارامترهای ناشناس
+    (channel_binding / options) را به‌عنوان تنظیمِ سرور می‌فرستد و سرور اتصال را رد می‌کند ⇒ KV بی‌صدا
+    غیرفعال می‌شد و کوکی‌ها با هر ری‌استارت می‌پریدند. اینجا آن‌ها را برمی‌داریم."""
+    try:
+        u = urllib.parse.urlsplit(dsn)
+        q = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+             if k.lower() not in ("channel_binding", "options")]
+        return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(q), u.fragment))
+    except ValueError:
+        return dsn
+
+
 async def _kv_init() -> None:
     """Pool را می‌سازد و جدول را (اگر نبود) می‌سازد. بدون DATABASE_URL کاری نمی‌کند."""
     global _KV_POOL
@@ -572,14 +590,29 @@ async def _kv_init() -> None:
     if asyncpg is None:
         log.warning("[KV] DATABASE_URL هست ولی پکیج asyncpg نصب نیست (pip install asyncpg). KV غیرفعال ماند.")
         return
-    try:
-        _KV_POOL = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
-        async with _KV_POOL.acquire() as conn:
-            await conn.execute(_KV_TABLE_SQL)
-        log.info("[KV] اتصال به Postgres برقرار شد — کوکی/فینگرپرینت/project_id دائمی خواهند بود.")
-    except Exception as exc:
-        _KV_POOL = None
-        log.warning("[KV] اتصال به DATABASE_URL ناموفق: %s — فقط فایل محلی استفاده می‌شود.", exc)
+    last_exc: Exception | None = None
+    for attempt in range(1, 4):   # Neon بعد از بیکاری دیر بیدار می‌شود؛ چند تلاش
+        try:
+            # statement_cache_size=0 → سازگار با pgbouncer/pooler نئون؛ max_inactive کوتاه → اتصال مرده نگه نمی‌دارد
+            _KV_POOL = await asyncpg.create_pool(
+                _kv_clean_dsn(DATABASE_URL), min_size=1, max_size=3,
+                statement_cache_size=0, command_timeout=30,
+                max_inactive_connection_lifetime=60, timeout=30,
+            )
+            async with _KV_POOL.acquire() as conn:
+                await conn.execute(_KV_TABLE_SQL)
+            log.info("[KV] اتصال به Postgres برقرار شد — کوکی/فینگرپرینت/project_id دائمی خواهند بود.")
+            return
+        except Exception as exc:
+            last_exc = exc
+            if _KV_POOL is not None:
+                with suppress(Exception):
+                    await _KV_POOL.close()
+            _KV_POOL = None
+            log.warning("[KV] تلاش %d/3 برای اتصال به DATABASE_URL ناموفق: %s", attempt, exc)
+            await asyncio.sleep(2.0 * attempt)
+    log.error("[KV] ⚠️ اتصال به DATABASE_URL ناموفق ماند: %s — فقط فایل محلی استفاده می‌شود؛ "
+              "با ری‌استارت/دیپلوی کوکی‌های چرخیده می‌پرند!", last_exc)
 
 
 async def _kv_hydrate_live_dir() -> None:
@@ -620,30 +653,64 @@ def _kv_push_file(path: str) -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    loop.create_task(_kv_push_file_async(path))
+    task = loop.create_task(_kv_push_file_async(path))
+    _KV_PENDING.add(task)
+    task.add_done_callback(_KV_PENDING.discard)
 
 
-async def _kv_push_file_async(path: str) -> None:
+async def _kv_push_file_async(path: str) -> bool:
     try:
         with open(path, "rb") as f:
             data = f.read()
     except OSError:
-        return
+        _KV_FAILED.discard(path)
+        return False
     key = os.path.basename(path)
+    for attempt in range(1, 4):
+        try:
+            if _KV_POOL is None:
+                break
+            async with _KV_POOL.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO flow_kv (key, value, updated_at) VALUES ($1, $2, now()) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                    key, data,
+                )
+            _KV_FAILED.discard(path)
+            return True
+        except Exception as exc:
+            log.warning("[KV] sync دیتابیس برای %s ناموفق (تلاش %d/3): %s", key, attempt, exc)
+            await asyncio.sleep(0.7 * attempt)
+    _KV_FAILED.add(path)     # در دور بعدیِ برداشتِ کوکی یا موقع خاموشی دوباره امتحان می‌شود
+    return False
+
+
+async def _kv_delete_key(key: str) -> None:
+    """کلید را از KV دائمی پاک می‌کند (مثلاً کوکیِ منقضی‌شده)."""
+    if _KV_POOL is None:
+        return
     try:
-        assert _KV_POOL is not None
         async with _KV_POOL.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO flow_kv (key, value, updated_at) VALUES ($1, $2, now()) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-                key, data,
-            )
+            await conn.execute("DELETE FROM flow_kv WHERE key = $1", key)
     except Exception as exc:
-        log.warning("[KV] sync دیتابیس برای %s ناموفق: %s", key, exc)
+        log.warning("[KV] حذف %s از دیتابیس ناموفق: %s", key, exc)
+
+
+async def _kv_flush(timeout: float = 20.0) -> None:
+    """صبر می‌کند همهٔ pushهای در حال انجام تمام شوند و شکست‌خورده‌ها را دوباره می‌فرستد.
+    ⚠️ قبلاً push با create_task بدونِ انتظار بود و بلافاصله بعدش pool بسته می‌شد؛ پس آخرین (و مهم‌ترین)
+    کوکیِ چرخیده هنگام ری‌استارت هیچ‌وقت در دیتابیس نمی‌نشست و بعد از بالا آمدن، نسخهٔ قدیمیِ باطل‌شده بازیابی می‌شد."""
+    pending = [t for t in list(_KV_PENDING) if not t.done()]
+    if pending:
+        with suppress(Exception):
+            await asyncio.wait(pending, timeout=timeout)
+    for path in list(_KV_FAILED):
+        await _kv_push_file_async(path)
 
 
 async def _kv_close() -> None:
     global _KV_POOL
+    await _kv_flush()
     if _KV_POOL is not None:
         with suppress(Exception):
             await _KV_POOL.close()
@@ -740,6 +807,42 @@ def _sha_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# انقضای کوکی: وقتی گوگل نشست را قطعاً کشته (چند بار پشت‌سرهم ریدایرکت به صفحهٔ ورود)،
+#   ۱) کوکی‌های قدیمی از حافظه/دیسک/دیتابیس پاک می‌شوند،
+#   ۲) هشِ کوکی‌های پایه (همانی که در گیت‌هاب/COOKIES_JSON است) در {stem}.dead ثبت می‌شود تا با
+#      ری‌استارت دوباره همان کوکی مرده بارگذاری نشود،
+#   ۳) به ادمین در تلگرام خبر داده می‌شود که کوکی جدید بگذارد.
+# کوکیِ جدید = محتوایی که هشش در .dead نیست؛ با دیپلوی/ری‌استارتِ بعدی خودکار پذیرفته می‌شود.
+# ---------------------------------------------------------------------------
+COOKIE_DEAD_STRIKES = max(1, int(os.environ.get("FLOW_COOKIE_DEAD_STRIKES", "2")))
+COOKIE_EXPIRED_COOLDOWN_S = int(os.environ.get("FLOW_COOKIE_EXPIRED_COOLDOWN_S", "600"))
+COOKIE_ALERT_REPEAT_S = float(os.environ.get("FLOW_COOKIE_ALERT_REPEAT_H", "6")) * 3600
+_ALERT_LAST: dict[str, float] = {}
+
+
+def _dead_path(spec: AccountSpec) -> str:
+    return os.path.join(os.path.dirname(spec.live_path), f"{spec.stem}.dead")
+
+
+def _dead_shas(spec: AccountSpec) -> set[str]:
+    try:
+        data = json.loads(_read_text(_dead_path(spec)))
+        return {str(x) for x in (data.get("shas") or []) if x}
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def _current_source_shas(spec: AccountSpec) -> set[str]:
+    out: set[str] = set()
+    if spec.base_path and os.path.isfile(spec.base_path):
+        with suppress(OSError):
+            out.add(_sha_text(_read_text(spec.base_path)))
+    if spec.env_raw:
+        out.add(_sha_text(spec.env_raw.strip()))
+    return out
+
+
 def _commit_base_sha(spec: AccountSpec) -> None:
     """بعد از اولین ذخیرهٔ موفقِ live: «این پایه مصرف شد؛ از این به بعد live برنده است»."""
     sha = _PENDING_BASE_SHA.pop(spec.stem, None)
@@ -763,6 +866,7 @@ def _load_account_cookies(spec: AccountSpec, tag: str) -> list[dict[str, Any]]:
     فایلی که خراب باشد رد می‌شود و منبع بعدی امتحان می‌شود.
     """
     sources: list[tuple[str, str | None]] = []
+    dead = _dead_shas(spec)
 
     live_ok = (not COOKIES_FORCE_ENV) and os.path.isfile(spec.live_path)
     base_ok = spec.base_path is not None and os.path.isfile(spec.base_path)
@@ -771,6 +875,11 @@ def _load_account_cookies(spec: AccountSpec, tag: str) -> list[dict[str, Any]]:
     if base_ok and spec.base_path is not None:
         with suppress(OSError):
             base_sha = _sha_text(_read_text(spec.base_path))
+    if base_ok and base_sha and base_sha in dead:
+        log.warning("[%s] کوکیِ پایه همان کوکیِ منقضی‌شدهٔ قبلی است؛ نادیده گرفته شد (کوکی تازه بگذار).", tag)
+        base_ok = False
+        base_sha = ""
+    env_dead = bool(spec.env_raw) and _sha_text(spec.env_raw.strip()) in dead
 
     if live_ok and base_ok and spec.base_path is not None:
         seen = ""
@@ -792,8 +901,11 @@ def _load_account_cookies(spec: AccountSpec, tag: str) -> list[dict[str, Any]]:
     for kind in order:
         path = spec.live_path if kind == "live" else spec.base_path
         sources.append((kind, path))
-    if spec.env_raw:
+    if spec.env_raw and not env_dead:
         sources.append(("env", None))
+
+    if not sources and dead:
+        raise _CookiesExpired(f"کوکی‌های {spec.stem} منقضی شده‌اند؛ منتظر کوکی جدید.")
 
     for kind, path in sources:
         try:
@@ -821,6 +933,13 @@ class _AccountUnavailable(Exception):
         super().__init__(message)
         self.reason = reason
         self.cooldown_s = cooldown_s
+
+
+class _CookiesExpired(_AccountUnavailable):
+    """کوکی‌ها قطعاً مرده‌اند و تا گذاشتنِ کوکی جدید هیچ تلاشی به گوگل زده نمی‌شود."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, "expired", COOKIE_EXPIRED_COOLDOWN_S)
 
 
 class _AuthError(_AccountUnavailable):
@@ -867,6 +986,9 @@ class Account:
     disabled_reason: str = ""
     last_error: str = ""
     keepalive_task: "asyncio.Task[None] | None" = None
+    dead_strikes: int = 0                      # دفعاتِ پشت‌سرهمِ ریدایرکت به صفحهٔ ورود
+    needs_cookies: bool = False                # کوکی منقضی شده؛ منتظر کوکی جدید
+    cookies_expired_at: float = 0.0
 
     @property
     def fp_path(self) -> str:
@@ -1125,6 +1247,8 @@ async def _save_live_cookies(acct: Account, force: bool = False) -> None:
     """
     page = acct.page
     try:
+        if acct.needs_cookies:
+            return  # کوکی منقضی اعلام شده؛ هرگز کوکی‌های logged-out را جای کوکی سالم ننویس
         if page is None or page.is_closed():
             return
         dead = _session_dead_url(page.url) if force else (not _session_ok(page.url))
@@ -1158,6 +1282,12 @@ async def _save_live_cookies(acct: Account, force: bool = False) -> None:
 
         acct.cookie_sig = sig
         _commit_base_sha(acct.spec)
+        acct.dead_strikes = 0
+        _dp = _dead_path(acct.spec)
+        if os.path.exists(_dp):          # نشستِ تازه ذخیره شد ⇒ علامتِ «منقضی» دیگر لازم نیست
+            with suppress(OSError):
+                os.unlink(_dp)
+            asyncio.get_running_loop().create_task(_kv_delete_key(os.path.basename(_dp)))
         log.info("[%s] [COOKIE-SYNC] ✅ %d کوکی در %s ذخیره شد.", acct.id, len(cookies), os.path.basename(path))
     except Exception as exc:
         log.warning("[%s] [COOKIE-SYNC] خطا در ذخیره کوکی‌ها: %s", acct.id, exc)
@@ -1425,6 +1555,89 @@ async def _rotate_project(acct: Account, reason: str) -> str:
 # Session open / keepalive / lifecycle
 # ---------------------------------------------------------------------------
 
+def _notify_telegram_sync(text: str) -> bool:
+    """پیام را مستقیم به ادمین در تلگرام می‌فرستد (اختیاری؛ با env). ربات اصلی هم از /health خبر می‌گیرد."""
+    token = ""
+    for name in ("FLOW_NOTIFY_BOT_TOKEN", "BOT_TOKEN", "TOKEN", "ARCHIVE_BOT_TOKEN"):
+        token = os.environ.get(name, "").strip()
+        if token:
+            break
+    chat = (os.environ.get("FLOW_NOTIFY_CHAT_ID", "") or os.environ.get("ADMIN_ID", "")).strip()
+    if not token or not chat:
+        return False
+    try:
+        import urllib.request
+        body = urllib.parse.urlencode({"chat_id": chat, "text": text[:3900], "disable_web_page_preview": "true"}).encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[COOKIE-ALERT] ارسال به تلگرام ناموفق: %s", type(exc).__name__)
+        return False
+
+
+async def _alert_cookies_expired(acct: Account, force: bool = False) -> None:
+    now = time.time()
+    last = _ALERT_LAST.get(acct.spec.stem, 0.0)
+    if not force and last and now - last < COOKIE_ALERT_REPEAT_S:
+        return
+    _ALERT_LAST[acct.spec.stem] = now
+    others = sum(1 for a in state.accounts if a is not acct and not a.needs_cookies)
+    tail = ("هنوز %d اکانت دیگه کار می‌کنه." % others) if others else "⛔️ ساخت و ادیت عکس تا گذاشتنِ کوکی جدید کار نمی‌کنه."
+    text = (
+        f"🍪⚠️ کوکی‌های اکانت «{acct.spec.stem}» منقضی شد.\n"
+        "کوکی‌های قدیمی از حافظهٔ سرویس پاک شدن.\n\n"
+        "👉 کوکی جدید رو از مرورگر export کن و جای cookies.json (یا COOKIES_JSON) بذار، بعد دیپلوی/ری‌استارت کن. "
+        "کوکی‌ای که با قبلی یکسان باشه رد می‌شه.\n\n" + tail
+    )
+    await asyncio.get_running_loop().run_in_executor(None, _notify_telegram_sync, text)
+
+
+async def _declare_cookies_expired(acct: Account, url: str) -> None:
+    """کوکی‌های اکانت را «مرده» اعلام می‌کند: پاک‌کردن از حافظه/دیسک/دیتابیس + ثبت هش + اطلاع به ادمین."""
+    spec = acct.spec
+    log.error("[%s] ❌ کوکی‌ها منقضی شده‌اند (url=%s). کوکی‌های قدیمی پاک می‌شوند؛ کوکی جدید لازم است.", acct.id, url)
+    acct.needs_cookies = True          # از این لحظه _save_live_cookies هیچ چیزی نمی‌نویسد
+    acct.cookies_expired_at = time.time()
+    acct.cookie_sig = ""
+    acct.boot_cache = {}
+    # ۱) حافظه
+    if acct.context is not None:
+        with suppress(Exception):
+            await acct.context.clear_cookies()
+    # ۲) هشِ منابعِ فعلی ⇒ با ری‌استارت دوباره بارگذاری نشوند
+    shas = _current_source_shas(spec) | _dead_shas(spec)
+    try:
+        dp = _dead_path(spec)
+        os.makedirs(os.path.dirname(dp), mode=0o700, exist_ok=True)
+        tmp = dp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"shas": sorted(shas), "at": int(time.time())}, f)
+        os.replace(tmp, dp)
+        _kv_push_file(dp)
+    except OSError as exc:
+        log.warning("[%s] نوشتن %s.dead ناموفق: %s", acct.id, spec.stem, exc)
+    # ۳) فایل live (دیسک + دیتابیس)
+    with suppress(OSError):
+        if os.path.isfile(spec.live_path):
+            os.unlink(spec.live_path)
+    await _kv_delete_key(os.path.basename(spec.live_path))
+    # ۴) اطلاع به ادمین (در پس‌زمینه)
+    asyncio.get_running_loop().create_task(_alert_cookies_expired(acct, force=True))
+
+
+async def _note_session_dead(acct: Account, url: str) -> None:
+    """هر بار که صفحه به ورود ریدایرکت شد صدا زده می‌شود؛ بعد از COOKIE_DEAD_STRIKES بار پشت‌سرهم، انقضا قطعی است."""
+    acct.dead_strikes += 1
+    if acct.dead_strikes < COOKIE_DEAD_STRIKES:
+        log.warning("[%s] نشست به صفحهٔ ورود رفت (%d/%d) — یک بار دیگر چک می‌شود.", acct.id, acct.dead_strikes, COOKIE_DEAD_STRIKES)
+        return
+    await _declare_cookies_expired(acct, url)
+    with suppress(Exception):
+        await _teardown_account(acct)
+    raise _CookiesExpired(f"کوکی‌های {acct.spec.stem} منقضی شدند. URL: {url}")
+
+
 async def _open_session(acct: Account) -> None:
     """
     صفحه را به پروژه‌ی اکانت می‌برد، اعتبار نشست را چک می‌کند، در صورت نبودن پروژه
@@ -1438,7 +1651,9 @@ async def _open_session(acct: Account) -> None:
     if acct.project_id:
         await page.wait_for_timeout(PROJECT_SETTLE_MS)
     if not _session_ok(page.url):
+        await _note_session_dead(acct, page.url)        # بعد از چند بار پشت‌سرهم: _CookiesExpired
         raise _AuthError(f"نشست منقضی شده. URL: {page.url}")
+    acct.dead_strikes = 0
 
     if acct.project_id and acct.project_id not in page.url:
         log.warning("[%s] پروژه‌ی %s وجود ندارد (ریدایرکت به %s)", acct.id, acct.project_id, page.url)
@@ -1552,6 +1767,7 @@ async def _init_account(acct: Account, browser: Browser) -> None:
     ok, _fail = await inject_cookies(acct.context, cookies_raw, acct.id)
     if ok == 0:
         raise _AuthError("هیچ کوکی‌ای با موفقیت تزریق نشد.")
+    acct.needs_cookies = False   # کوکیِ تازه پذیرفته شد؛ اگر باز هم مرده باشد دوباره اعلام می‌شود
 
     acct.project_id = _resolve_initial_project(acct)
     acct.page = await acct.context.new_page()
@@ -1578,6 +1794,8 @@ async def _init_account(acct: Account, browser: Browser) -> None:
     with suppress(Exception):
         await _rotate_google_cookies(acct)
     acct.enable()
+    acct.needs_cookies = False
+    acct.dead_strikes = 0
     log.info("[%s] ✅ آماده (project=%s)", acct.id, acct.project_id)
 
 
@@ -1644,6 +1862,8 @@ async def _keepalive_loop(acct: Account, first_delay: float) -> None:
     """
     await asyncio.sleep(first_delay)
     while True:
+        if acct.needs_cookies:
+            await _alert_cookies_expired(acct)        # حداکثر هر COOKIE_ALERT_REPEAT_S یک بار
         # try-lock با ۵ ثانیه مهلت: اگر اکانت مشغولِ تولید/درخواست است، این دورِ
         # keepalive رد می‌شود (رِند اکنون) تا تولیدِ کاربر تا ۶۰ ثانیه پشتِ ریلود قفل نخورد.
         got = False
@@ -4715,6 +4935,7 @@ async def health(request: Request) -> dict[str, Any]:
                 "boot_tokens_cached": bool(acct.boot_cache.get("at")),
                 "last_error": acct.last_error or None,
                 "cookie_source": _COOKIE_SOURCE.get(acct.id),
+                "needs_cookies": acct.needs_cookies,
             }
         )
 
@@ -4731,6 +4952,7 @@ async def health(request: Request) -> dict[str, Any]:
         "browser_connected": browser_ok,
         "accounts_total": len(accounts),
         "accounts_usable": usable,
+        "accounts_expired": [a.spec.stem for a in state.accounts if a.needs_cookies],
     }
     # بدون توکن فقط خلاصه: project_id و URL صفحه فاش نمی‌شود
     if not _token_ok(request):
