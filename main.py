@@ -40,6 +40,13 @@ FastAPI + Playwright (async) | Python 3.11+
   هر stem یک اکانت است. اگر فایل پایه از live جدیدتر باشد (کوکی تازه گذاشته‌ای) پایه برنده است.
   COOKIES_JSON (env) هم به‌عنوان اکانت اضافه «cookies.env» شمرده می‌شود.
 
+ماندگاریِ LIVE_DIR بدون ولوم (DATABASE_URL، اختیاری):
+  اگر ولوم قابل‌نوشتن در دسترس نیست، یک DATABASE_URL (Postgres) بده. هر فایل LIVE_DIR
+  (کوکی live، fp.json، project_id، basesha، boot marker) بعد از نوشتنِ محلی در جدول
+  flow_kv هم ذخیره می‌شود و موقع بالاآمدن، قبل از discover_accounts()، از دیتابیس در
+  LIVE_DIR بازیابی می‌شود — پس با هر ری‌استارت/دیپلوی روی دیسک موقتی هم چیزی گم نمی‌شود.
+  بدون DATABASE_URL رفتار دقیقاً مثل قبل (فقط فایل) است.
+
 ضدِ منقضی‌شدن کوکی (v3.1):
   - RotateCookies: هر چند تیکِ keepalive یک‌بار به accounts.google.com/RotateCookiesPage
     می‌رویم (origin=flow) تا خودِ سرویس «چرخانندهٔ» نشست باشد و کوکی تازه ذخیره شود —
@@ -102,6 +109,10 @@ try:
     from playwright_stealth import StealthConfig
 except ImportError:
     StealthConfig = None
+try:
+    import asyncpg
+except ImportError:  # DATABASE_URL ست نشود یا پکیج نصب نباشد → KV دائمی غیرفعال، فقط فایل
+    asyncpg = None  # type: ignore[assignment]
 
 _STEALTH_JS_TEMPLATE = """
 ((cfg) => {
@@ -482,6 +493,116 @@ class AccountSpec:
     env_raw: str | None = None   # فقط برای اکانت COOKIES_JSON
 
 
+# ---------------------------------------------------------------------------
+# KV دائمی (Postgres) — جایگزینِ ولوم قابل‌نوشتن برای LIVE_DIR
+# ---------------------------------------------------------------------------
+# وقتی ولوم پولی/در دسترس نیست: DATABASE_URL را به یک Postgres بده (Neon، Supabase،
+# افزونه‌ی Postgres ریلوی/رندر و... رایگان هم دارند). هر فایلی که در LIVE_DIR نوشته می‌شود
+# (کوکی live، فینگرپرینت fp.json، project_id، basesha، boot marker) بعد از نوشتنِ محلی،
+# نسخه‌اش هم در جدول flow_kv ذخیره می‌شود؛ موقعِ بالا آمدن، قبل از discover_accounts()
+# همه از دیتابیس در LIVE_DIR بازنویسی می‌شوند — پس با هر دیپلوی/ری‌استارت (حتی روی دیسک
+# موقتی/افمرال) چیزی گم نمی‌شود. بدون DATABASE_URL دقیقاً مثل قبل (فقط فایل) کار می‌کند.
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+_KV_POOL: asyncpg.pool.Pool | None = None
+_KV_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS flow_kv (
+    key        TEXT PRIMARY KEY,
+    value      BYTEA NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+)
+"""
+
+
+async def _kv_init() -> None:
+    """Pool را می‌سازد و جدول را (اگر نبود) می‌سازد. بدون DATABASE_URL کاری نمی‌کند."""
+    global _KV_POOL
+    if not DATABASE_URL:
+        log.warning(
+            "[KV] DATABASE_URL ست نشده — کوکی/فینگرپرینت/project_id فقط روی دیسک "
+            "می‌مانند (با ری‌استارت/دیپلوی روی دیسک موقتی ممکن است بپرند)."
+        )
+        return
+    if asyncpg is None:
+        log.warning("[KV] DATABASE_URL هست ولی پکیج asyncpg نصب نیست (pip install asyncpg). KV غیرفعال ماند.")
+        return
+    try:
+        _KV_POOL = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+        async with _KV_POOL.acquire() as conn:
+            await conn.execute(_KV_TABLE_SQL)
+        log.info("[KV] اتصال به Postgres برقرار شد — کوکی/فینگرپرینت/project_id دائمی خواهند بود.")
+    except Exception as exc:
+        _KV_POOL = None
+        log.warning("[KV] اتصال به DATABASE_URL ناموفق: %s — فقط فایل محلی استفاده می‌شود.", exc)
+
+
+async def _kv_hydrate_live_dir() -> None:
+    """قبل از discover_accounts(): هرچه قبلاً در دیتابیس ذخیره شده را در LIVE_DIR می‌نویسد."""
+    if _KV_POOL is None:
+        return
+    try:
+        os.makedirs(LIVE_DIR, mode=0o700, exist_ok=True)
+        async with _KV_POOL.acquire() as conn:
+            rows = await conn.fetch("SELECT key, value FROM flow_kv")
+    except Exception as exc:
+        log.warning("[KV] خواندن اولیه از دیتابیس ناموفق: %s", exc)
+        return
+    restored = 0
+    for row in rows:
+        key = row["key"]
+        if "/" in key or "\\" in key or key in (".", ".."):
+            continue  # امنیت: کلید نباید از LIVE_DIR بیرون بزند
+        dst = os.path.join(LIVE_DIR, key)
+        try:
+            tmp = dst + ".kvtmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(row["value"])
+            os.replace(tmp, dst)
+            restored += 1
+        except OSError as exc:
+            log.warning("[KV] نوشتنِ %s روی دیسک ناموفق: %s", key, exc)
+    if restored:
+        log.info("[KV] %d فایل از دیتابیس در LIVE_DIR بازیابی شد.", restored)
+
+
+def _kv_push_file(path: str) -> None:
+    """بعد از نوشتن موفقِ یک فایل در LIVE_DIR، کپی‌اش را (در پس‌زمینه) در KV دائمی می‌کند."""
+    if _KV_POOL is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.create_task(_kv_push_file_async(path))
+
+
+async def _kv_push_file_async(path: str) -> None:
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return
+    key = os.path.basename(path)
+    try:
+        assert _KV_POOL is not None
+        async with _KV_POOL.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO flow_kv (key, value, updated_at) VALUES ($1, $2, now()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                key, data,
+            )
+    except Exception as exc:
+        log.warning("[KV] sync دیتابیس برای %s ناموفق: %s", key, exc)
+
+
+async def _kv_close() -> None:
+    global _KV_POOL
+    if _KV_POOL is not None:
+        with suppress(Exception):
+            await _KV_POOL.close()
+        _KV_POOL = None
+
+
 def _natural_key(text: str) -> list[Any]:
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", text)]
 
@@ -583,6 +704,7 @@ def _commit_base_sha(spec: AccountSpec) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(sha)
         os.replace(tmp, path)
+        _kv_push_file(path)
     except OSError as exc:
         log.warning("ذخیرهٔ هشِ پایهٔ کوکی (%s) ناموفق: %s", spec.stem, exc)
 
@@ -871,6 +993,7 @@ def _save_project_id(acct: Account) -> None:
     try:
         with open(acct.project_path, "w", encoding="utf-8") as f:
             f.write(acct.project_id)
+        _kv_push_file(acct.project_path)
     except OSError as exc:
         log.warning("[%s] ذخیره‌ی project_id ناموفق: %s", acct.id, exc)
 
@@ -939,6 +1062,7 @@ async def _save_live_cookies(acct: Account, force: bool = False) -> None:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(cookies, f, ensure_ascii=False, indent=2)
             os.replace(tmp, path)
+            _kv_push_file(path)
         except BaseException:
             with suppress(OSError):
                 os.unlink(tmp)
@@ -1116,6 +1240,20 @@ async def _refresh_boot_tokens(acct: Account) -> dict[str, str]:
 # Project rotation
 # ---------------------------------------------------------------------------
 
+_BTN_SNAP_JS = """() => [...document.querySelectorAll('button,[role=button],a,[aria-label]')].slice(0, 40).map(e =>
+  [e.tagName.toLowerCase(), (e.getAttribute('role') || ''), (e.getAttribute('aria-label') || '').slice(0, 30),
+   (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 24)].join('|'))"""
+
+
+async def _buttons_snapshot(page: Page) -> str:
+    """لیست کوتاه دکمه‌های صفحه (tag|role|aria-label|text) برای ساختنِ selector درست از روی پیوی."""
+    try:
+        items = await asyncio.wait_for(page.evaluate(_BTN_SNAP_JS), timeout=4)
+        return f"url={page.url[:70]} buttons={items}"
+    except Exception as exc:  # noqa: BLE001
+        return f"snapshot failed: {exc}"
+
+
 async def _rotate_project(acct: Account, reason: str) -> str:
     """
     پروژه‌ی جدید برای همین اکانت می‌سازد، project_id را عوض می‌کند، bootstrap را از نو
@@ -1158,9 +1296,13 @@ async def _rotate_project(acct: Account, reason: str) -> str:
             if NEW_PROJECT_SELECTOR:
                 btn = page.locator(NEW_PROJECT_SELECTOR)
             else:
-                btn = page.get_by_role(
-                    "button", name=re.compile(r"(new|create)\s+project", re.I)
-                ).or_(page.locator(plus_css))
+                _np = re.compile(r"(new|create|start)\s+(a\s+)?(new\s+)?project", re.I)
+                btn = (
+                    page.get_by_role("button", name=_np)
+                    .or_(page.get_by_role("link", name=_np))
+                    .or_(page.get_by_text(_np))
+                    .or_(page.locator(plus_css))
+                )
             await btn.first.click(timeout=10_000)
             await page.wait_for_url(_is_new_project, timeout=ROTATE_TIMEOUT_MS)
 
@@ -1182,12 +1324,13 @@ async def _rotate_project(acct: Account, reason: str) -> str:
         acct.project_id = old_id
         raise
     except Exception as exc:
-        log.error("[%s] [ROTATE] شکست: %s — بازگشت به پروژه‌ی %s", acct.id, exc, old_id)
+        _snap = await _buttons_snapshot(page)
+        log.error("[%s] [ROTATE] شکست: %s — بازگشت به پروژه‌ی %s | %s", acct.id, str(exc)[:160], old_id, _snap[:700])
         acct.project_id = old_id
         if old_id:
             with suppress(Exception):
                 await _goto_settled(page, _project_url(acct, old_id), timeout=60_000)
-        raise RuntimeError(f"rotate ناموفق: {exc}") from exc
+        raise RuntimeError(f"rotate ناموفق: {str(exc)[:160]} | {_snap[:700]}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1262,6 +1405,7 @@ def _load_fingerprint(acct: Account) -> dict[str, Any]:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(fp, f, ensure_ascii=False, indent=2)
         os.replace(tmp, acct.fp_path)
+        _kv_push_file(acct.fp_path)
         log.info("[%s] [FP] فینگرپرینت جدید ذخیره شد (ua=%.60s mobile=%s)", acct.id, ua, mobile)
     except OSError as exc:
         log.warning("[%s] [FP] ذخیرهٔ فینگرپرینت ناموفق (حافظه‌ای استفاده می‌شود): %s", acct.id, exc)
@@ -2025,6 +2169,10 @@ AGENT_URL_FRAG = "flowCreationAgent"
 # تا FLOW_UI_ERROR_RETRIES بار کلیک روی «Try again» → اگر نشد _BuggedProject → پروژه/چتِ جدید + یک تلاش مجدد.
 UI_ERROR_PATTERN = os.environ.get("FLOW_UI_ERROR_PATTERN", r"something went wrong").strip()
 UI_ERROR_RETRIES = int(os.environ.get("FLOW_UI_ERROR_RETRIES", "1"))
+# FLOW_UI_ERROR_ROTATE=1 → بعد از ناموفق‌شدنِ «Try again» پروژهٔ جدید بساز و یک بار دوباره بفرست.
+# پیش‌فرض خاموش: لاگ‌ها نشان داد خطا مخصوصِ پرامپت است («a tree» در همان پروژه/چت درست ساخته می‌شود ولی
+# «Russian girl ...» دوبار پشت‌هم خطا می‌دهد)، پس ساختن پروژهٔ جدید فقط ~۳۰ثانیه وقت می‌سوزاند.
+UI_ERROR_ROTATE = os.environ.get("FLOW_UI_ERROR_ROTATE", "0").strip() == "1"
 _TRY_AGAIN_RE = re.compile(r"^\s*try again\s*$", re.IGNORECASE)
 _UI_ERR_JS = """(src) => {
   const t = document.body ? document.body.innerText : '';
@@ -2236,7 +2384,13 @@ class _GenTracker:
                     break
             self.err_baseline = n
             return
-        self._finish("err", _BuggedProject(f"ui-error x{self.ui_errors}: {snip[:120]}"))
+        _msg = f"ui-error x{self.ui_errors}: {snip[:120]}"
+        if UI_ERROR_ROTATE:
+            self._finish("err", _BuggedProject(_msg))
+        else:
+            self._finish("err", HTTPException(status_code=422, detail=(
+                "Flow agent returned 'Something went wrong' even after Try again — the prompt was most likely "
+                "rejected by Flow (safety/policy, e.g. wording like 'girl'); try rewording. " + _msg)))
 
     async def _on_agent(self, resp: PlaywrightResponse) -> None:
         try:
@@ -3088,6 +3242,7 @@ def _storage_boot_check() -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"count": count, "at": now}, f)
         os.replace(tmp, marker)
+        _kv_push_file(marker)
     except OSError as exc:
         _STORAGE_INFO["persistent"] = False
         log.warning("[STORAGE] نوشتن در LIVE_DIR (%s) ممکن نیست: %s", LIVE_DIR, exc)
@@ -3112,6 +3267,9 @@ def _storage_boot_check() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     log.info("⚙️  در حال راه‌اندازی مرورگر Playwright...")
+
+    await _kv_init()
+    await _kv_hydrate_live_dir()
 
     specs = discover_accounts()
     if not specs:
@@ -3189,6 +3347,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 with suppress(Exception):
                     await state.browser.close()
                 state.browser = None
+            await _kv_close()
             log.info("مرورگر بسته شد.")
 
 
