@@ -112,14 +112,6 @@ from playwright.async_api import (
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 try:
-    from playwright_stealth import stealth_async
-except ImportError:  # pkg_resources/setuptools missing on py3.12 -> fallback to minimal init-script
-    stealth_async = None
-try:
-    from playwright_stealth import StealthConfig
-except ImportError:
-    StealthConfig = None
-try:
     import asyncpg
 except ImportError:  # DATABASE_URL ست نشود یا پکیج نصب نباشد → KV دائمی غیرفعال، فقط فایل
     asyncpg = None  # type: ignore[assignment]
@@ -964,7 +956,7 @@ def _project_url(acct: Account, pid: str | None = None) -> str:
 # (اسکرین‌شات مشکی، هیچ textarea/contenteditable در DOM → «prompt field not found»).
 # برای خاموش‌کردن: FLOW_SW_RASTER=0
 SW_RASTER_ON = os.environ.get("FLOW_SW_RASTER", "1").strip() != "0"
-# ابزار عیب‌یابی (فقط با env): FLOW_STEALTH=0 → playwright-stealth و init-scriptهای ما خاموش
+# ابزار عیب‌یابی (فقط با env): FLOW_STEALTH=0 → init-script داخلی (_stealth_js_for) خاموش
 #   (اگر یکی از evasionها اسکریپت Flow را بکشد، صفحه خالی/سیاه می‌ماند).
 # FLOW_NEW_HEADLESS=1 → Chromium کامل با headless جدید (channel="chromium")؛ به Chrome واقعی نزدیک‌تر.
 STEALTH_ON = os.environ.get("FLOW_STEALTH", "1").strip() != "0"
@@ -980,28 +972,69 @@ _CONSENT_BTN_RE = re.compile(
 )
 
 
-async def _dismiss_overlays(page: Page) -> bool:
-    """اگر دکمهٔ رضایت/کوکی در DOM بود کلیکش می‌کند؛ True = بسته شد. هرگز خطا نمی‌دهد.
-    قبلاً فقط وقتی is_visible() بود کلیک می‌شد و خطا فقط در سطح debug لاگ می‌شد؛ در لاگ دیده شد که
-    «OK, got it» تا آخر در DOM می‌ماند. حالا: کلیک عادی → کلیک force → el.click() با JS."""
+_CONSENT_JS = """
+(src) => {
+    const re = new RegExp(src, 'i');
+    let n = 0;
+    for (const el of document.querySelectorAll('button,[role=button],a,input[type=button],input[type=submit]')) {
+        const t = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+        if (t && re.test(t)) { el.click(); n++; }
+    }
+    return n;
+}
+"""
+
+
+async def _click_consent_in_frame(frame: Any) -> bool:
+    """همهٔ دکمه‌های رضایت یک frame: کلیک عادی → force=True → el.click() با JS → اسکن JS خام DOM."""
+    clicked = False
     try:
-        btn = page.get_by_role("button", name=_CONSENT_BTN_RE).first
-        if await btn.count() == 0:
-            return False
-        try:
-            if await btn.is_visible():
-                await btn.click(timeout=3_000)
-            else:
-                await btn.click(timeout=3_000, force=True)
-        except Exception as exc:
-            log.warning("[UI] کلیک عادی روی بنر رضایت نشد (%s)؛ تلاش با JS click", str(exc)[:120])
-            await btn.evaluate("el => el.click()")
-        log.info("[UI] بنر کوکی/رضایت بسته شد (OK, got it)")
-        await asyncio.sleep(random.uniform(0.6, 1.4))
-        return True
+        loc = frame.get_by_role("button", name=_CONSENT_BTN_RE)
+        for i in range(min(await loc.count(), 5)):
+            btn = loc.nth(i)
+            try:
+                if await btn.is_visible():
+                    await btn.click(timeout=3_000)
+                else:
+                    await btn.click(timeout=3_000, force=True)
+                clicked = True
+            except Exception as exc:
+                log.warning("[UI] کلیک عادی روی بنر رضایت نشد (%s)؛ تلاش با force/JS", str(exc)[:120])
+                try:
+                    await btn.click(timeout=3_000, force=True)
+                    clicked = True
+                except Exception:
+                    with suppress(Exception):
+                        await btn.evaluate("el => el.click()")
+                        clicked = True
+    except Exception as exc:
+        log.debug("[UI] get_by_role رضایت در frame ناموفق: %s", str(exc)[:120])
+    if not clicked:  # دکمه‌ای که role/نام قابل‌دسترس ندارد یا زیر لایه‌ای گیر کرده
+        with suppress(Exception):
+            if await frame.evaluate(_CONSENT_JS, _CONSENT_BTN_RE.pattern):
+                clicked = True
+    return clicked
+
+
+async def _dismiss_overlays(page: Page) -> bool:
+    """بنر رضایت/کوکی («OK, got it» و ...) را در صفحهٔ اصلی و همهٔ iframeها می‌بندد؛ True = حداقل یکی بسته شد.
+    هرگز خطا نمی‌دهد."""
+    closed = False
+    try:
+        for frame in list(page.frames):
+            try:
+                if frame.is_detached():
+                    continue
+                if await _click_consent_in_frame(frame):
+                    closed = True
+            except Exception as exc:
+                log.debug("[UI] frame رضایت رد شد: %s", str(exc)[:120])
+        if closed:
+            log.info("[UI] بنر کوکی/رضایت بسته شد (OK, got it)")
+            await asyncio.sleep(random.uniform(0.6, 1.4))
     except Exception as exc:
         log.warning("[UI] dismiss overlay ناموفق: %s", str(exc)[:160])
-    return False
+    return closed
 
 
 async def _goto_settled(page: Page, url: str, timeout: int | None = None) -> None:
@@ -1525,24 +1558,13 @@ async def _init_account(acct: Account, browser: Browser) -> None:
             "⚠️ reCAPTCHA Enterprise روی Flow ممکن است در این حالت امتیاز پایین بدهد و ایجنت «Something went wrong» برگرداند؛ "
             "اگر برای عیب‌یابیِ صفحهٔ سیاه نیست، متغیر FLOW_STEALTH را حذف کن.", acct.id)
     else:
-        # playwright-stealth==1.0.6 (API: stealth_async). init-script روی page ثبت می‌شود و با
-        # هر goto/reload keepalive دوباره اجرا می‌شود؛ باید قبل از اولین ناوبری صدا زده شود.
-        if stealth_async is not None:
-            # navigator_user_agent=False: getter تزریق‌شده‌ی stealth 1.0.6 با `ReferenceError: opts is not defined`
-            # می‌ترکد و اسکریپت‌های صفحه‌ی Flow که navigator.userAgent می‌خوانند را می‌کشد (body خالی).
-            # UA از قبل در _new_context ست شده؛ نیازی به این evasion نیست.
-            cfg = None
-            if StealthConfig is not None:
-                cfg = StealthConfig()
-                cfg.navigator_user_agent = False
-            await stealth_async(acct.page, cfg)
-        else:
-            log.warning("[%s] playwright_stealth در دسترس نیست؛ fallback کامل فعال شد", acct.id)
-            # fallback خودِ ما: platform/languages هم‌خوان با UA فینگرپرینت
-            await acct.page.add_init_script(
-                _stealth_js_for(str(acct.fingerprint.get("ua", _DEFAULT_UA)),
-                                [str(acct.fingerprint.get("locale", "en-US")), "en"])
-            )
+        # فقط init-script داخلی (_stealth_js_for)؛ کتابخانهٔ playwright-stealth کاملاً حذف شده چون
+        # ReferenceErrorهای utils/opts/generateMagicArray اپ Angular را می‌کشت (صفحهٔ سیاه).
+        # init-script روی page ثبت می‌شود و با هر goto/reload دوباره اجرا می‌شود؛ قبل از اولین ناوبری.
+        await acct.page.add_init_script(
+            _stealth_js_for(str(acct.fingerprint.get("ua", _DEFAULT_UA)),
+                            [str(acct.fingerprint.get("locale", "en-US")), "en"])
+        )
     log.info("[%s] باز کردن صفحه: %s", acct.id, _project_url(acct))
     await _open_session(acct)
     # بوت اول: کوکی‌های تازه‌شده (ممکن است گوگل هنگام ناوبری اول چرخانده باشد) ذخیره شود
@@ -3785,7 +3807,7 @@ def build_emoji_banner(image_paths: list[str], text: str = "", out_path: Optiona
         x0 = margin + (inner - len(row_icons) * cell) // 2
         for c, im in enumerate(row_icons):
             im = im.copy()
-            im.thumbnail((cell, cell), getattr(Image, "Resampling", Image).LANCZOS)
+            im.thumbnail((cell, cell), Image.Resampling.LANCZOS)
             x = x0 + c * cell + (cell - im.width) // 2
             y = y0 + r * cell + (cell - im.height) // 2
             canvas.alpha_composite(im, dest=(x, y))
@@ -3893,14 +3915,18 @@ def register_command_handlers(bot: telebot.TeleBot) -> None:
         if not paths:
             bot.reply_to(message, "❌ ایموجی پیدا یا دانلود نشد.")
             return
+        path = paths[0]
         try:
-            with open(paths[0], "rb") as fh:
-                bot.send_sticker(message.chat.id, fh, **_reply_kw(message))
+            with open(path, "rb") as fh:
+                if path.endswith(".webm"):
+                    bot.send_animation(message.chat.id, fh, **_reply_kw(message))
+                else:
+                    bot.send_sticker(message.chat.id, fh, **_reply_kw(message))
         except ApiTelegramException as exc:
-            log.warning("send_sticker ناموفق (%s): %s", os.path.basename(paths[0]), exc)
-            if paths[0].endswith((".tgs", ".webm")):  # ایموجی ۱۰۰×۱۰۰ همیشه به‌عنوان استیکر پذیرفته نمی‌شود
+            log.warning("ارسال %s ناموفق: %s", os.path.basename(path), exc)
+            if path.endswith((".tgs", ".webm")):  # fallback: ارسال به‌صورت سند
                 try:
-                    with open(paths[0], "rb") as fh:
+                    with open(path, "rb") as fh:
                         bot.send_document(message.chat.id, fh, **_reply_kw(message))
                     return
                 except ApiTelegramException as exc2:

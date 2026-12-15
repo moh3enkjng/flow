@@ -13,14 +13,6 @@ uvicorn[standard]>=0.29.0
 # اگر خواستی آپدیت کنی، هر دو جا (این فایل + FROM در Dockerfile) را با هم عوض کن.
 playwright==1.49.0
 
-# Stealth: حذف اثر انگشت اتوماسیون (navigator.webdriver و ...) از page
-# ⚠️ روی 1.0.6 پین شده چون API ‏`stealth_async(page)` فقط در سری 1.x هست؛ در 2.x حذف شده.
-playwright-stealth==1.0.6
-
-# playwright-stealth 1.0.6 باید pkg_resources را import کند؛ در پایتون 3.12 دیگر setuptools پیش‌فرض نصب نیست.
-# پین <81: pkg_resources در نسخه‌های جدیدتر setuptools حذف/منسوخ می‌شود.
-setuptools<81
-
 # ربات تلگرام (آرشیو ایموجی پرمیوم + دستورهای /sticker /banner /promo /getid)
 pyTelegramBotAPI>=4.22.0
 
