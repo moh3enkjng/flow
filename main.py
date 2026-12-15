@@ -63,6 +63,14 @@ FastAPI + Playwright (async) | Python 3.11+
     keepalive (۰.۷۵-۱.۳۵×) و مکث‌های تصادفی بین کارها.
   - /cookies (loopback یا FLOW_DEBUG_KEY): کوکی‌های تازهٔ هر اکانت را JSON برمی‌گرداند.
   - FLOW_BL_FALLBACK / FLOW_MODEL: مقادیر RPC قابل‌تنظیم از env شدند.
+
+آرشیو ایموجی پرمیوم تلگرام (اختیاری، داخل همین فایل):
+  اگر ARCHIVE_BOT_TOKEN و ARCHIVE_CHAT_ID (env) ست شوند، موقع بالاآمدن سرویس یک ربات
+  pyTelegramBotAPI در یک thread پس‌زمینه اجرا می‌شود و پیام‌های «#save <key>» حاوی
+  ایموجی پرمیوم را در emoji_bank.db ذخیره می‌کند. توابع: register_archive_handlers،
+  send_archived_premium، fetch_emoji_files. بدون آن دو متغیر هیچ اتفاقی نمی‌افتد.
+  (BOT_TOKEN هم به‌عنوان جایگزین ARCHIVE_BOT_TOKEN پذیرفته می‌شود.)
+  دستورهای ربات: /sticker <id> ، /banner <id ...> <text> ، /promo <key> ، /getid (ریپلای).
 """
 
 from __future__ import annotations
@@ -77,13 +85,15 @@ import os
 import random
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Iterator, Optional
 
@@ -1560,6 +1570,8 @@ def _attach_debug_listeners(acct: Account) -> None:
     page.on("pageerror", lambda e: _push(f"pageerror: {e}"))
     page.on("console", lambda m: _push(f"console.{m.type}: {m.text}") if m.type in ("error", "warning") else None)
     page.on("requestfailed", lambda r: _push(f"reqfailed: {r.url[:120]} {r.failure}"))
+    page.on("crash", lambda *_: _push("PAGE CRASH: renderer crashed (احتمالاً کمبود RAM)"))
+    page.on("response", lambda r: _push(f"http {r.status}: {r.url[:140]}") if r.status >= 400 and "google-analytics" not in r.url else None)
 
 
 async def _startup_account(acct: Account, browser: Browser) -> None:
@@ -3316,12 +3328,681 @@ def _storage_boot_check() -> None:
 
 
 # ---------------------------------------------------------------------------
+# آرشیو و بازنشر ایموجی پرمیوم تلگرام (pyTelegramBotAPI sync + SQLite)
+# فعال‌سازی: env به نام‌های ARCHIVE_BOT_TOKEN و ARCHIVE_CHAT_ID (بدون آن‌ها غیرفعال است)
+# ---------------------------------------------------------------------------
+
+try:
+    import telebot
+    from telebot.apihelper import ApiTelegramException
+    from telebot.types import ReactionTypeEmoji
+except ImportError:  # بدون pyTelegramBotAPI فقط قابلیت آرشیو خاموش می‌ماند
+    telebot = None  # type: ignore[assignment]
+    ReactionTypeEmoji = None  # type: ignore[assignment,misc]
+
+    class ApiTelegramException(Exception):  # type: ignore[no-redef]
+        error_code = None
+        result_json: dict = {}
+
+try:
+    from telebot.types import ReplyParameters
+except ImportError:
+    ReplyParameters = None  # type: ignore[assignment,misc]
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # بدون Pillow فقط /banner غیرفعال می‌شود
+    Image = ImageDraw = ImageFont = None  # type: ignore[assignment]
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display as _bidi_display
+except ImportError:  # بدون این دو، متن فارسی/عربی درست متصل نمی‌شود
+    arabic_reshaper = None  # type: ignore[assignment]
+    _bidi_display = None  # type: ignore[assignment]
+
+DB_PATH = os.environ.get("EMOJI_BANK_DB", "emoji_bank.db")
+REACTION_EMOJI = "👍"
+_SAVE_RE = re.compile(r"^#save\s+(\S+)", re.IGNORECASE)
+_CONTENT_TYPES = [
+    "text", "photo", "video", "animation", "document", "audio", "voice",
+    "video_note", "sticker", "poll", "contact", "location", "venue",
+]
+_MAX_EMOJI_IDS_PER_REQUEST = 200
+
+_db_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# SQLite
+# ---------------------------------------------------------------------------
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    """جدول آرشیو را (در صورت نبودن) می‌سازد."""
+    with _db_lock, closing(_connect()) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS emoji_archive (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                key_name          TEXT    NOT NULL UNIQUE,
+                archive_chat_id   INTEGER NOT NULL,
+                message_id        INTEGER NOT NULL,
+                custom_emoji_ids  TEXT    NOT NULL DEFAULT '[]',
+                created_at        TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+
+def _save_record(key_name: str, archive_chat_id: int, message_id: int, emoji_ids: list[str]) -> None:
+    init_db()
+    with _db_lock, closing(_connect()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO emoji_archive (key_name, archive_chat_id, message_id, custom_emoji_ids)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(key_name) DO UPDATE SET
+                archive_chat_id  = excluded.archive_chat_id,
+                message_id       = excluded.message_id,
+                custom_emoji_ids = excluded.custom_emoji_ids,
+                created_at       = CURRENT_TIMESTAMP
+            """,
+            (key_name, int(archive_chat_id), int(message_id), json.dumps(emoji_ids, ensure_ascii=False)),
+        )
+
+
+def get_record(key_name: str) -> Optional[dict[str, Any]]:
+    """رکورد متناظر با key_name را برمی‌گرداند (یا None)."""
+    init_db()
+    with _db_lock, closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT key_name, archive_chat_id, message_id, custom_emoji_ids, created_at "
+            "FROM emoji_archive WHERE key_name = ?",
+            (key_name,),
+        ).fetchone()
+    if row is None:
+        return None
+    rec = dict(row)
+    try:
+        rec["custom_emoji_ids"] = json.loads(rec["custom_emoji_ids"] or "[]")
+    except (TypeError, ValueError):
+        rec["custom_emoji_ids"] = []
+    return rec
+
+
+def list_keys() -> list[str]:
+    init_db()
+    with _db_lock, closing(_connect()) as conn:
+        rows = conn.execute("SELECT key_name FROM emoji_archive ORDER BY key_name").fetchall()
+    return [r["key_name"] for r in rows]
+
+
+def delete_record(key_name: str) -> bool:
+    init_db()
+    with _db_lock, closing(_connect()) as conn, conn:
+        cur = conn.execute("DELETE FROM emoji_archive WHERE key_name = ?", (key_name,))
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _call_with_retry(func, *args, **kwargs):
+    """یک بار روی 429 (Too Many Requests) بعد از retry_after دوباره تلاش می‌کند."""
+    try:
+        return func(*args, **kwargs)
+    except ApiTelegramException as exc:
+        if getattr(exc, "error_code", None) != 429:
+            raise
+        retry_after = 1
+        try:
+            retry_after = int(exc.result_json.get("parameters", {}).get("retry_after", 1))
+        except Exception:
+            pass
+        time.sleep(min(max(retry_after, 1), 30))
+        return func(*args, **kwargs)
+
+
+def _extract_custom_emoji_ids(message: Any) -> list[str]:
+    """custom_emoji_idهای یکتا (با حفظ ترتیب) از entities متن یا caption."""
+    entities = list(message.entities or []) + list(message.caption_entities or [])
+    seen: dict[str, None] = {}
+    for ent in entities:
+        if getattr(ent, "type", None) == "custom_emoji":
+            cid = getattr(ent, "custom_emoji_id", None)
+            if cid:
+                seen.setdefault(str(cid), None)
+    return list(seen)
+
+
+def _first_line(message: Any) -> str:
+    text = message.text or message.caption or ""
+    return text.split("\n", 1)[0].strip()
+
+
+def _react(bot: telebot.TeleBot, chat_id: int, message_id: int) -> None:
+    try:
+        _call_with_retry(bot.set_message_reaction, chat_id, message_id, [ReactionTypeEmoji(REACTION_EMOJI)])
+    except ApiTelegramException as exc:
+        log.warning("ثبت ری‌اکشن ناموفق (chat=%s msg=%s): %s", chat_id, message_id, exc)
+    except Exception as exc:  # نسخه‌ی قدیمی کتابخانه بدون set_message_reaction
+        log.warning("ری‌اکشن پشتیبانی نشد: %s: %s", type(exc).__name__, exc)
+
+
+# ---------------------------------------------------------------------------
+# 2) ثبت خودکار از چت آرشیو
+# ---------------------------------------------------------------------------
+
+def register_archive_handlers(bot: telebot.TeleBot, archive_chat_id: int) -> None:
+    """
+    هر پیامِ ارسالی (یا ویرایش‌شده) در archive_chat_id که entity از نوع custom_emoji داشته باشد و
+    خط اولش با «#save <key_name>» شروع شود، در دیتابیس ذخیره می‌شود و یک ری‌اکشن تایید می‌گیرد.
+    """
+    init_db()
+    archive_chat_id = int(archive_chat_id)
+
+    def _in_archive(message: Any) -> bool:
+        return message.chat is not None and message.chat.id == archive_chat_id
+
+    def _handle(message: Any) -> None:
+        try:
+            match = _SAVE_RE.match(_first_line(message))
+            if not match:
+                return
+            emoji_ids = _extract_custom_emoji_ids(message)
+            if not emoji_ids:
+                return
+            key_name = match.group(1)
+            _save_record(key_name, message.chat.id, message.message_id, emoji_ids)
+            log.info("آرشیو شد: key=%s msg=%s emojis=%d", key_name, message.message_id, len(emoji_ids))
+            _react(bot, message.chat.id, message.message_id)
+        except sqlite3.Error as exc:
+            log.error("خطای SQLite هنگام ثبت: %s", exc)
+        except ApiTelegramException as exc:
+            log.error("خطای تلگرام هنگام ثبت: %s", exc)
+        except Exception:
+            log.exception("خطای پیش‌بینی‌نشده در هندلر آرشیو")
+
+    kwargs = dict(func=_in_archive, content_types=_CONTENT_TYPES)
+    bot.message_handler(**kwargs)(_handle)
+    bot.edited_message_handler(**kwargs)(_handle)
+    bot.channel_post_handler(**kwargs)(_handle)
+    bot.edited_channel_post_handler(**kwargs)(_handle)
+
+
+# ---------------------------------------------------------------------------
+# 3) بازنشر بدون افت کیفیت
+# ---------------------------------------------------------------------------
+
+def send_archived_premium(
+    bot: telebot.TeleBot,
+    target_chat_id: int,
+    key_name: str,
+    reply_to_message_id: int = None,
+) -> bool:
+    """
+    پیام آرشیوشده را با forward_message به target_chat_id می‌فرستد تا ایموجی‌های پرمیوم
+    کاملاً سالم و متحرک نمایش داده شوند. در صورت موفقیت True برمی‌گرداند.
+
+    توجه: متد forwardMessage در Bot API پارامتر reply ندارد؛ reply_to_message_id فقط برای
+    سازگاری امضا پذیرفته می‌شود و روی فوروارد اعمال نمی‌شود.
+    """
+    try:
+        record = get_record(key_name)
+    except sqlite3.Error as exc:
+        log.error("خطای SQLite هنگام خواندن key=%s: %s", key_name, exc)
+        return False
+    if record is None:
+        log.warning("کلید «%s» در آرشیو نیست.", key_name)
+        return False
+
+    if reply_to_message_id is not None:
+        log.debug("forward_message از reply پشتیبانی نمی‌کند؛ reply_to_message_id=%s نادیده گرفته شد.",
+                  reply_to_message_id)
+
+    try:
+        _call_with_retry(
+            bot.forward_message,
+            chat_id=target_chat_id,
+            from_chat_id=record["archive_chat_id"],
+            message_id=record["message_id"],
+        )
+        return True
+    except ApiTelegramException as exc:
+        log.error("فوروارد key=%s به %s ناموفق: %s", key_name, target_chat_id, exc)
+        return False
+    except Exception:
+        log.exception("خطای پیش‌بینی‌نشده در send_archived_premium")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 4) دانلود فایل خام ایموجی‌ها
+# ---------------------------------------------------------------------------
+
+_EXTS = (".tgs", ".webm", ".webp")
+
+
+def _cached_path(cache_dir: str, emoji_id: str) -> Optional[str]:
+    for ext in _EXTS:
+        path = os.path.join(cache_dir, f"{emoji_id}{ext}")
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+    return None
+
+
+def _sticker_ext(sticker: Any) -> str:
+    if getattr(sticker, "is_animated", False):
+        return ".tgs"
+    if getattr(sticker, "is_video", False):
+        return ".webm"
+    return ".webp"
+
+
+def fetch_emoji_files(bot: telebot.TeleBot, custom_emoji_ids: list[str], cache_dir: str = "emoji_cache") -> list[str]:
+    """
+    فایل خام (.tgs / .webm / .webp) هر custom emoji را دانلود و در cache_dir ذخیره می‌کند.
+    مسیرها به ترتیب ورودی برگردانده می‌شوند؛ ایموجی‌های ناموفق حذف می‌شوند.
+    فایل‌های موجود در کش دوباره دانلود نمی‌شوند (و حتی درخواست API هم برایشان زده نمی‌شود).
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+
+    ordered: list[str] = []
+    for cid in custom_emoji_ids or []:
+        cid = str(cid).strip()
+        if cid.isdigit() and cid not in ordered:
+            ordered.append(cid)
+
+    paths: dict[str, str] = {}
+    missing: list[str] = []
+    for cid in ordered:
+        cached = _cached_path(cache_dir, cid)
+        if cached:
+            paths[cid] = cached
+        else:
+            missing.append(cid)
+
+    for i in range(0, len(missing), _MAX_EMOJI_IDS_PER_REQUEST):
+        chunk = missing[i:i + _MAX_EMOJI_IDS_PER_REQUEST]
+        try:
+            stickers = _call_with_retry(bot.get_custom_emoji_stickers, chunk) or []
+        except ApiTelegramException as exc:
+            log.error("get_custom_emoji_stickers ناموفق: %s", exc)
+            continue
+        except Exception:
+            log.exception("خطای پیش‌بینی‌نشده در get_custom_emoji_stickers")
+            continue
+
+        for sticker in stickers:
+            cid = str(getattr(sticker, "custom_emoji_id", "") or "")
+            if cid not in chunk:
+                continue
+            dest = os.path.join(cache_dir, f"{cid}{_sticker_ext(sticker)}")
+            tmp = f"{dest}.part"
+            try:
+                file_info = _call_with_retry(bot.get_file, sticker.file_id)
+                data = _call_with_retry(bot.download_file, file_info.file_path)
+                if not data:
+                    raise ValueError("فایل دانلودشده خالی است")
+                with open(tmp, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp, dest)
+                paths[cid] = dest
+            except ApiTelegramException as exc:
+                log.error("دانلود ایموجی %s ناموفق: %s", cid, exc)
+            except (OSError, ValueError) as exc:
+                log.error("ذخیره ایموجی %s ناموفق: %s", cid, exc)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+
+    return [paths[cid] for cid in ordered if cid in paths]
+
+
+# ---------------------------------------------------------------------------
+# 5) استیکر ترکیبی (Pillow) و دستورهای ربات
+# ---------------------------------------------------------------------------
+
+import functools
+
+_BANNER_SIZE = 512
+_BANNER_MAX_ICONS = 12
+_BANNER_MAX_BYTES = 512 * 1024  # سقف حجم استیکر ثابت تلگرام
+_RTL_RE = re.compile(r"[\u0590-\u08FF\uFB50-\uFEFF]")
+_EMOJI_ID_RE = re.compile(r"\d{10,}")
+_FONT_CANDIDATES = (
+    os.environ.get("EMOJI_BANNER_FONT", ""),
+    "Vazirmatn-Regular.ttf", "Vazir.ttf", "NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "DejaVuSans-Bold.ttf", "DejaVuSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "C:/Windows/Fonts/tahoma.ttf", "C:/Windows/Fonts/arial.ttf",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _find_font_path() -> Optional[str]:
+    for cand in _FONT_CANDIDATES:
+        if not cand:
+            continue
+        try:
+            ImageFont.truetype(cand, 20)
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def _banner_font(size: int) -> Any:
+    path = _find_font_path()
+    if path:
+        return ImageFont.truetype(path, size)
+    try:
+        return ImageFont.load_default(size)  # Pillow >= 10.1
+    except TypeError:
+        return ImageFont.load_default()
+
+
+@functools.lru_cache(maxsize=1)
+def _has_raqm() -> bool:
+    try:
+        from PIL import features
+        return bool(features.check("raqm"))
+    except Exception:
+        return False
+
+
+def _shape_text(text: str) -> str:
+    if _has_raqm():  # raqm خودش bidi/shaping را انجام می‌دهد؛ دوباره‌کاری متن را وارونه می‌کند
+        return text
+    if arabic_reshaper and _bidi_display and _RTL_RE.search(text):
+        return _bidi_display(arabic_reshaper.reshape(text))
+    return text
+
+
+def _wrap_lines(draw: Any, text: str, font: Any, max_w: int) -> list[str]:
+    lines: list[str] = []
+    for para in text.split("\n"):
+        cur = ""
+        for word in para.split():
+            trial = f"{cur} {word}".strip()
+            if not cur or draw.textlength(_shape_text(trial), font=font) <= max_w:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = word
+        lines.append(cur)
+    return [ln for ln in lines if ln] or [""]
+
+
+def build_emoji_banner(image_paths: list[str], text: str = "", out_path: Optional[str] = None) -> str:
+    """
+    تصویرهای ایموجی (webp/png/بندانگشتی استیکر) را کنار متن روی بوم شفاف 512x512 می‌چیند و
+    به‌صورت WEBP ذخیره می‌کند. آیکون‌ها بالا (شبکه‌ی وسط‌چین) و متن پایین (خودکار هم‌اندازه) است.
+    مسیر فایل خروجی را برمی‌گرداند؛ اگر out_path ندهی یک فایل موقت ساخته می‌شود (حذفش با تماس‌گیرنده).
+    """
+    if Image is None:
+        raise RuntimeError("Pillow نصب نیست (pip install Pillow).")
+
+    icons = []
+    for path in image_paths[:_BANNER_MAX_ICONS]:
+        try:
+            with Image.open(path) as im:
+                icons.append(im.convert("RGBA"))
+        except Exception as exc:  # .tgs/.webm یا فایل خراب
+            log.warning("banner: تصویر %s خوانده نشد: %s", path, exc)
+    if not icons:
+        raise ValueError("هیچ تصویر قابل‌خواندنی برای ساخت بنر نیست.")
+
+    size, margin = _BANNER_SIZE, 16
+    text = (text or "").strip()
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+
+    inner = size - 2 * margin
+    icon_h = inner if not text else int(inner * 0.55)
+    text_h = 0 if not text else inner - icon_h - 8
+
+    n = len(icons)
+    cols = min(n, 4) if n > 1 else 1
+    rows = -(-n // cols)
+    cell = max(16, min(inner // cols, icon_h // rows))
+    grid_h = rows * cell
+    y0 = margin + (icon_h - grid_h) // 2
+    for r in range(rows):
+        row_icons = icons[r * cols:(r + 1) * cols]
+        x0 = margin + (inner - len(row_icons) * cell) // 2
+        for c, im in enumerate(row_icons):
+            im = im.copy()
+            im.thumbnail((cell, cell), getattr(Image, "Resampling", Image).LANCZOS)
+            x = x0 + c * cell + (cell - im.width) // 2
+            y = y0 + r * cell + (cell - im.height) // 2
+            canvas.alpha_composite(im, dest=(x, y))
+
+    if text:
+        font, lines, line_h, stroke = None, [], 0, 2
+        for fs in range(120, 17, -4):
+            font = _banner_font(fs)
+            stroke = max(2, fs // 14)
+            lines = _wrap_lines(draw, text, font, inner - 2 * stroke)
+            line_h = int(fs * 1.25)
+            widest = max(draw.textlength(_shape_text(ln), font=font) for ln in lines)
+            if len(lines) * line_h <= text_h and widest <= inner - 2 * stroke:
+                break
+        y = margin + icon_h + 8 + max(0, (text_h - len(lines) * line_h) // 2)
+        for ln in lines:
+            shaped = _shape_text(ln)
+            w = draw.textlength(shaped, font=font)
+            draw.text(((size - w) / 2, y), shaped, font=font, fill=(255, 255, 255, 255),
+                      stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
+            y += line_h
+
+    if out_path is None:
+        fd, out_path = tempfile.mkstemp(prefix="banner_", suffix=".webp")
+        os.close(fd)
+    for quality in (95, 85, 75, 60, 45):
+        canvas.save(out_path, "WEBP", quality=quality, method=4)
+        if os.path.getsize(out_path) <= _BANNER_MAX_BYTES:
+            break
+    return out_path
+
+
+def _emoji_image_paths(bot: telebot.TeleBot, emoji_ids: list[str], cache_dir: str = "emoji_cache") -> list[str]:
+    """برای هر ایموجی مسیر تصویرِ قابل‌خواندن با Pillow: خودِ .webp یا بندانگشتیِ استیکر برای .tgs/.webm."""
+    ids = list(dict.fromkeys(emoji_ids))
+    raw = {os.path.splitext(os.path.basename(p))[0]: p for p in fetch_emoji_files(bot, ids, cache_dir)}
+    result: dict[str, str] = {}
+    need: list[str] = []
+    for cid in ids:
+        path = raw.get(cid)
+        if path and path.endswith(".webp"):
+            result[cid] = path
+        elif path:
+            thumb = os.path.join(cache_dir, f"{cid}_thumb.img")
+            if os.path.isfile(thumb) and os.path.getsize(thumb) > 0:
+                result[cid] = thumb
+            else:
+                need.append(cid)
+    if need:
+        try:
+            stickers = _call_with_retry(bot.get_custom_emoji_stickers, need) or []
+        except Exception as exc:
+            log.error("دریافت بندانگشتی ایموجی‌ها ناموفق: %s", exc)
+            stickers = []
+        for st in stickers:
+            cid = str(getattr(st, "custom_emoji_id", "") or "")
+            th = getattr(st, "thumbnail", None) or getattr(st, "thumb", None)
+            if cid not in need or th is None:
+                continue
+            try:
+                info = _call_with_retry(bot.get_file, th.file_id)
+                data = _call_with_retry(bot.download_file, info.file_path)
+                dest = os.path.join(cache_dir, f"{cid}_thumb.img")
+                with open(dest, "wb") as fh:
+                    fh.write(data)
+                result[cid] = dest
+            except Exception as exc:
+                log.error("دانلود بندانگشتی %s ناموفق: %s", cid, exc)
+    return [result[cid] for cid in ids if cid in result]
+
+
+def _reply_kw(message: Any) -> dict[str, Any]:
+    if ReplyParameters is not None:
+        return {"reply_parameters": ReplyParameters(message_id=message.message_id)}
+    return {"reply_to_message_id": message.message_id}
+
+
+def _cmd_args(message: Any) -> str:
+    parts = (message.text or "").split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def register_command_handlers(bot: telebot.TeleBot) -> None:
+    """دستورهای /sticker و /banner و /promo و /getid را روی ربات ثبت می‌کند."""
+
+    def guarded(fn):
+        @functools.wraps(fn)
+        def wrapper(message: Any) -> None:
+            try:
+                fn(message)
+            except Exception:
+                log.exception("خطا در اجرای دستور: %s", (message.text or "")[:60])
+                with suppress(Exception):
+                    bot.reply_to(message, "❌ خطای داخلی؛ دوباره تلاش کن.")
+        return wrapper
+
+    @bot.message_handler(commands=["sticker"])
+    @guarded
+    def _cmd_sticker(message: Any) -> None:
+        args = _cmd_args(message).split()
+        if not args or not args[0].isdigit():
+            bot.reply_to(message, "استفاده: /sticker <custom_emoji_id>")
+            return
+        paths = fetch_emoji_files(bot, [args[0]])
+        if not paths:
+            bot.reply_to(message, "❌ ایموجی پیدا یا دانلود نشد.")
+            return
+        try:
+            with open(paths[0], "rb") as fh:
+                bot.send_sticker(message.chat.id, fh, **_reply_kw(message))
+        except ApiTelegramException as exc:
+            log.warning("send_sticker ناموفق (%s): %s", os.path.basename(paths[0]), exc)
+            if paths[0].endswith((".tgs", ".webm")):  # ایموجی ۱۰۰×۱۰۰ همیشه به‌عنوان استیکر پذیرفته نمی‌شود
+                try:
+                    with open(paths[0], "rb") as fh:
+                        bot.send_document(message.chat.id, fh, **_reply_kw(message))
+                    return
+                except ApiTelegramException as exc2:
+                    log.error("send_document هم ناموفق: %s", exc2)
+            bot.reply_to(message, "❌ ارسال استیکر ناموفق بود.")
+
+    @bot.message_handler(commands=["banner"])
+    @guarded
+    def _cmd_banner(message: Any) -> None:
+        m = re.match(r"^(\d{10,}(?:[,\s]+\d{10,})*)(?:\s+(.*))?$", _cmd_args(message), re.S)
+        if not m:
+            bot.reply_to(message, "استفاده: /banner <emoji_id> <text>")
+            return
+        ids = _EMOJI_ID_RE.findall(m.group(1))[:_BANNER_MAX_ICONS]
+        text = (m.group(2) or "").strip()
+        if Image is None:
+            bot.reply_to(message, "❌ Pillow نصب نیست.")
+            return
+        paths = _emoji_image_paths(bot, ids)
+        if not paths:
+            bot.reply_to(message, "❌ ایموجی پیدا یا دانلود نشد.")
+            return
+        out = None
+        try:
+            out = build_emoji_banner(paths, text)
+            with open(out, "rb") as fh:
+                bot.send_sticker(message.chat.id, fh, **_reply_kw(message))
+        except ValueError as exc:
+            bot.reply_to(message, f"❌ {exc}")
+        except ApiTelegramException as exc:
+            log.error("ارسال بنر ناموفق: %s", exc)
+            bot.reply_to(message, "❌ ارسال استیکر ناموفق بود.")
+        finally:
+            if out and os.path.exists(out):
+                with suppress(OSError):
+                    os.remove(out)
+
+    @bot.message_handler(commands=["promo"])
+    @guarded
+    def _cmd_promo(message: Any) -> None:
+        args = _cmd_args(message).split()
+        if not args:
+            bot.reply_to(message, "استفاده: /promo <key_name>")
+            return
+        key = args[0]
+        if get_record(key) is None:
+            bot.reply_to(message, f"❌ کلید «{key}» پیدا نشد.")
+        elif not send_archived_premium(bot, message.chat.id, key, reply_to_message_id=message.message_id):
+            bot.reply_to(message, "❌ ارسال از آرشیو ناموفق بود.")
+
+    @bot.message_handler(commands=["getid"])
+    @guarded
+    def _cmd_getid(message: Any) -> None:
+        reply = message.reply_to_message
+        if reply is None:
+            bot.reply_to(message, "روی پیامِ دارای ایموجی پرمیوم ریپلای کن و /getid بفرست.")
+            return
+        ids = _extract_custom_emoji_ids(reply)  # entities + caption_entities
+        if not ids:
+            bot.reply_to(message, "❌ ایموجی پرمیومی در آن پیام نیست.")
+            return
+        for i in range(0, len(ids), 80):
+            body = "\n".join(f"<code>{cid}</code>" for cid in ids[i:i + 80])
+            bot.reply_to(message, body, parse_mode="HTML")
+
+
+def _start_archive_bot() -> Any:
+    """ربات آرشیو را (فقط با ARCHIVE_BOT_TOKEN + ARCHIVE_CHAT_ID) در thread جدا اجرا می‌کند."""
+    token = (os.environ.get("BOT_TOKEN") or os.environ.get("ARCHIVE_BOT_TOKEN") or "").strip()
+    chat_raw = os.environ.get("ARCHIVE_CHAT_ID", "").strip()
+    if not token or not chat_raw:
+        return None
+    if telebot is None:
+        log.warning("ربات آرشیو: پکیج pyTelegramBotAPI نصب نیست (pip install pyTelegramBotAPI).")
+        return None
+    try:
+        bot = telebot.TeleBot(token, threaded=True)
+        register_command_handlers(bot)  # قبل از هندلر آرشیو تا دستورها در چت آرشیو هم کار کنند
+        register_archive_handlers(bot, int(chat_raw))
+        threading.Thread(
+            target=lambda: bot.infinity_polling(
+                allowed_updates=["message", "edited_message", "channel_post", "edited_channel_post"],
+                skip_pending=True,
+            ),
+            name="archive-bot",
+            daemon=True,
+        ).start()
+        log.info("📦 ربات آرشیو ایموجی پرمیوم فعال شد (chat=%s).", chat_raw)
+        return bot
+    except Exception as exc:  # خطای ربات نباید سرویس اصلی را از کار بیندازد
+        log.warning("ربات آرشیو راه‌اندازی نشد: %s: %s", type(exc).__name__, str(exc)[:160])
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     log.info("⚙️  در حال راه‌اندازی مرورگر Playwright...")
+    archive_bot = _start_archive_bot()
 
     await _kv_init()
     await _kv_hydrate_live_dir()
@@ -3389,6 +4070,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             yield
         finally:
             log.info("در حال خاموش کردن...")
+            if archive_bot is not None:
+                with suppress(Exception):
+                    archive_bot.stop_polling()
             tasks = [a.keepalive_task for a in state.accounts if a.keepalive_task]
             tasks += [a.cookie_harvest_task for a in state.accounts if a.cookie_harvest_task]
             for task in tasks:

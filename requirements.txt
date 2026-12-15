@@ -20,3 +20,13 @@ playwright-stealth==1.0.6
 # playwright-stealth 1.0.6 باید pkg_resources را import کند؛ در پایتون 3.12 دیگر setuptools پیش‌فرض نصب نیست.
 # پین <81: pkg_resources در نسخه‌های جدیدتر setuptools حذف/منسوخ می‌شود.
 setuptools<81
+
+# ربات تلگرام (آرشیو ایموجی پرمیوم + دستورهای /sticker /banner /promo /getid)
+pyTelegramBotAPI>=4.22.0
+
+# ساخت استیکر ترکیبی (WEBP)
+Pillow>=10.1.0
+
+# اتصال و ترتیب درست حروف فارسی/عربی روی بنر
+arabic-reshaper>=3.0.0
+python-bidi>=0.4.2
