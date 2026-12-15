@@ -71,6 +71,11 @@ FastAPI + Playwright (async) | Python 3.11+
   send_archived_premium، fetch_emoji_files. بدون آن دو متغیر هیچ اتفاقی نمی‌افتد.
   (BOT_TOKEN هم به‌عنوان جایگزین ARCHIVE_BOT_TOKEN پذیرفته می‌شود.)
   دستورهای ربات: /sticker <id> ، /banner <id ...> <text> ، /promo <key> ، /getid (ریپلای).
+
+تعداد عکس:
+  - FLOW_IMAGE_COUNT (پیش‌فرض 1): قبل از هر ساخت، شمارندهٔ x1..x4 داخل UI فلو روی این عدد گذاشته می‌شود
+    (یک‌بار هم موقع بالاآمدن سرویس). /edit هم count را به همین عدد محدود می‌کند.
+  - سقف روزانهٔ کاربر داخل خود ربات است (IMG_DAILY_LIMIT + ADMIN_ID)؛ این سرویس سقفی اعمال نمی‌کند.
 """
 
 from __future__ import annotations
@@ -1567,6 +1572,8 @@ async def _init_account(acct: Account, browser: Browser) -> None:
         )
     log.info("[%s] باز کردن صفحه: %s", acct.id, _project_url(acct))
     await _open_session(acct)
+    with suppress(Exception):
+        await _ensure_image_count(acct.page, acct.id)   # یک‌بار موقع بالاآمدن: روی عدد ثابت
     # بوت اول: کوکی‌های تازه‌شده (ممکن است گوگل هنگام ناوبری اول چرخانده باشد) ذخیره شود
     with suppress(Exception):
         await _rotate_google_cookies(acct)
@@ -1813,6 +1820,13 @@ def _extract_image_url(text: str, exclude_ids: tuple[str, ...] = ()) -> Optional
 # ---------------------------------------------------------------------------
 # Request model
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# تعداد عکس در هر درخواست (شمارندهٔ x1..x4 فلو)
+# ---------------------------------------------------------------------------
+
+IMAGE_COUNT = max(1, min(4, int(os.environ.get("FLOW_IMAGE_COUNT", "1") or "1")))
+
 
 class GenerateRequest(BaseModel):
     prompt: str
@@ -2122,6 +2136,64 @@ async def _wait_prompt_field(page: Page):
             except PlaywrightError as exc:
                 log.warning("[GEN-UI] ریلود صفحه ناموفق: %s", exc)
     raise PlaywrightTimeout("prompt field not visible after reload")
+
+
+_COUNT_IN_TEXT_RE = re.compile(r"\bx\s?([1-4])\b", re.IGNORECASE)
+
+
+async def _read_count_pill(page: Page) -> tuple[Optional[Any], Optional[int]]:
+    """دکمهٔ پایین کادر پرامپت (مدل + نسبت + xN) و عدد فعلی‌اش."""
+    loc = page.locator("button, [role=button]").filter(has_text=_COUNT_IN_TEXT_RE)
+    n = await loc.count()
+    for i in range(n - 1, -1, -1):
+        el = loc.nth(i)
+        with suppress(PlaywrightError):
+            if not await el.is_visible():
+                continue
+            m = _COUNT_IN_TEXT_RE.search(await el.inner_text(timeout=1_500))
+            if m:
+                return el, int(m.group(1))
+    return None, None
+
+
+async def _ensure_image_count(page: Page, acct_id: str = "") -> bool:
+    """شمارندهٔ x1..x4 فلو را روی IMAGE_COUNT می‌گذارد (اگر از قبل درست بود هیچ کلیکی نمی‌زند).
+    هرگز خطا نمی‌دهد؛ True = عدد درست است."""
+    want = IMAGE_COUNT
+    try:
+        pill, cur = await _read_count_pill(page)
+        if pill is None:
+            log.info("[%s] [GEN-UI] دکمهٔ تعداد عکس (xN) پیدا نشد؛ رد شد.", acct_id)
+            return False
+        if cur == want:
+            return True
+        log.info("[%s] [GEN-UI] تعداد عکس x%s → x%d", acct_id, cur, want)
+        try:
+            await pill.click(timeout=4_000)
+        except Exception:
+            await pill.click(timeout=3_000, force=True)
+        await page.wait_for_timeout(600)
+        opt = page.get_by_text(re.compile(rf"^\s*x\s?{want}\s*$", re.IGNORECASE)).first
+        try:
+            await opt.click(timeout=4_000)
+        except Exception:
+            try:
+                await opt.click(timeout=3_000, force=True)
+            except Exception:
+                await opt.evaluate("el => el.click()")
+        await page.wait_for_timeout(500)
+        with suppress(Exception):
+            await page.keyboard.press("Escape")      # بستن پاپ‌آپ تنظیمات
+        await page.wait_for_timeout(500)
+        _pill2, cur2 = await _read_count_pill(page)
+        ok = cur2 == want
+        (log.info if ok else log.warning)("[%s] [GEN-UI] تعداد عکس بعد از تنظیم: x%s", acct_id, cur2)
+        return ok
+    except Exception as exc:
+        log.warning("[%s] [GEN-UI] تنظیم تعداد عکس ناموفق: %s", acct_id, str(exc)[:160])
+        with suppress(Exception):
+            await page.keyboard.press("Escape")
+        return False
 
 
 async def _submit_prompt(page: Page, prompt: str, acct_id: str = "") -> None:
@@ -2736,6 +2808,8 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         except RuntimeError as exc:
             raise _AccountDown(f"not inside a project (url={page.url}); rotate failed: {exc}") from exc
 
+    await _ensure_image_count(page, acct.id)   # فقط ۱ عکس (سهمیه‌ی Flow دو برابر مصرف نشود)
+
     loop = asyncio.get_running_loop()
     fut: "asyncio.Future[PlaywrightResponse]" = loop.create_future()
 
@@ -3230,6 +3304,18 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
                 except Exception:
                     raise err
                 continue
+            except (HTTPException, _AccountUnavailable):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                # خطای پیش‌بینی‌نشده (مثلاً KeyError/PlaywrightError) → به‌جای «Internal Server Error» خام،
+                # نوع و متن خطا در detail می‌آید (ربات در پیوی ادمین نشانش می‌دهد) و traceback لاگ می‌شود.
+                log.exception("[%s] [GEN] خطای پیش‌بینی‌نشده در %s", acct.id, getattr(pipeline, "__name__", "pipeline"))
+                if isinstance(exc, PlaywrightError) and "closed" in str(exc).lower():
+                    raise _AccountDown(f"page closed: {exc}") from exc
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"{getattr(pipeline, '__name__', 'pipeline')}: {type(exc).__name__}: {str(exc)[:300]}",
+                ) from exc
 
             # شمارش واقعی: /edit با count=4 چهار عکس می‌سازد؛ قبلاً همیشه ۱ اضافه
             # می‌شد و چرخشِ پیش‌دستانهٔ پروژه دیر اتفاق می‌افتاد.
@@ -4157,6 +4243,12 @@ MAX_BODY_BYTES = int(
 )
 
 
+@app.exception_handler(Exception)
+async def _unhandled_exc(request: Request, exc: Exception) -> JSONResponse:
+    log.exception("[HTTP] خطای مدیریت‌نشده روی %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": f"{type(exc).__name__}: {str(exc)[:300]}"})
+
+
 @app.middleware("http")
 async def _body_size_cap(request: Request, call_next):
     _remember_public_base(request)
@@ -4217,13 +4309,15 @@ def _img_cache_gc() -> None:
         total -= len(data)
 
 
-async def _fetch_image_bytes(acct: Account, url: str) -> tuple[bytes, str]:
-    ctx = acct.context
-    if ctx is None:
-        raise RuntimeError("context موجود نیست")
-    host = urllib.parse.urlsplit(url).netloc.lower()
-    if not any(host == h or host.endswith("." + h) for h in _IMG_FETCH_HOSTS):
-        raise RuntimeError(f"هاست غیرمجاز: {host}")
+# آدرس خامِ lh3/asb/<token> (بدون پسوند اندازه) فقط نسخهٔ کوچک/بندانگشتی (~۶۴KB) برمی‌گرداند؛
+# با پسوند اندازه (=s0 یعنی اصل) همان کیفیتی که داخل خود Flow دیده می‌شود. اولین پسوندی که جواب بدهد
+# می‌ماند؛ اگر هیچ‌کدام نشد آدرس خام. با FLOW_IMG_SIZE_SUFFIXES (جدا با ویرگول؛ خالی = خاموش) عوض می‌شود.
+IMG_SIZE_SUFFIXES = tuple(
+    x.strip() for x in os.environ.get("FLOW_IMG_SIZE_SUFFIXES", "=s0,=s4096,=w4096,=d").split(",") if x.strip()
+)
+
+
+async def _fetch_image_once(ctx: Any, url: str) -> tuple[bytes, str]:
     resp = await ctx.request.get(url, headers={"Referer": FLOW_ORIGIN + "/"}, timeout=30_000)
     try:
         if resp.status != 200:
@@ -4236,6 +4330,32 @@ async def _fetch_image_bytes(acct: Account, url: str) -> tuple[bytes, str]:
     if not data or (ctype and not ctype.startswith("image/")):
         raise RuntimeError(f"پاسخ عکس نیست (type={ctype or '?'} len={len(data or b'')})")
     return data, ctype or "image/jpeg"
+
+
+async def _fetch_image_bytes(acct: Account, url: str) -> tuple[bytes, str]:
+    ctx = acct.context
+    if ctx is None:
+        raise RuntimeError("context موجود نیست")
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    if not any(host == h or host.endswith("." + h) for h in _IMG_FETCH_HOSTS):
+        raise RuntimeError(f"هاست غیرمجاز: {host}")
+    sized = host.endswith("googleusercontent.com") and "=" not in url.rsplit("/", 1)[-1]
+    if sized:
+        for suf in IMG_SIZE_SUFFIXES:
+            try:
+                data, ctype = await _fetch_image_once(ctx, url + suf)
+            except Exception as exc:  # noqa: BLE001
+                log.info("[%s] [IMG-PROXY] پسوند %s جواب نداد: %s", acct.id, suf, str(exc)[:80])
+                continue
+            dims = ""
+            with suppress(Exception):
+                from io import BytesIO
+                from PIL import Image as _PILImage
+                dims = "x".join(map(str, _PILImage.open(BytesIO(data)).size))
+            log.info("[%s] [IMG-PROXY] کیفیت کامل با %s: %d بایت %s", acct.id, suf, len(data), dims)
+            return data, ctype
+        log.warning("[%s] [IMG-PROXY] هیچ پسوند اندازه‌ای کار نکرد؛ آدرس خام (احتمالاً کم‌کیفیت)", acct.id)
+    return await _fetch_image_once(ctx, url)
 
 
 async def _proxy_images(res: dict[str, Any]) -> dict[str, Any]:
@@ -4495,6 +4615,7 @@ async def _clean_b64(value: str, field_name: str) -> str:
 async def edit_image(req: EditRequest) -> dict[str, Any]:
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="پرامپت خالی است.")
+    req.count = min(req.count, IMAGE_COUNT)   # سهمیه‌ی Flow: فقط به‌اندازه‌ی FLOW_IMAGE_COUNT
     req.image_b64 = await _clean_b64(req.image_b64, "image_b64")
     req.extra_images_b64 = [
         await _clean_b64(x, f"extra_images_b64[{i}]")
