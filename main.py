@@ -219,17 +219,57 @@ COOKIES_DIR = os.environ.get("COOKIES_DIR", APP_DIR)
 # اول زیرپوشهٔ «live» کنار کوکی‌ها (دائمی)، اگر نوشتنی نبود فقط همان‌وقت /tmp.
 
 
-def _default_live_dir() -> str:
-    cand = os.path.join(COOKIES_DIR, "live")
+def _dir_writable(path: str) -> bool:
     try:
-        os.makedirs(cand, mode=0o700, exist_ok=True)
-        probe = os.path.join(cand, ".write_probe")
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        probe = os.path.join(path, ".write_probe")
         with open(probe, "w") as f:
             f.write("ok")
         os.unlink(probe)
-        return cand
+        return True
     except OSError:
-        return os.path.join(tempfile.gettempdir(), "flow_cookies_live")
+        return False
+
+
+def _find_persistent_volume() -> str | None:
+    """ولوم دائمیِ mount‌شده را خودکار پیدا می‌کند (Render disk، Railway volume، Fly، Docker volume...).
+    ترتیب: FLOW_DATA_DIR / RAILWAY_VOLUME_MOUNT_PATH → مسیرهای رایج که واقعاً mount هستند →
+    اسکن /proc/mounts برای دیسک‌های واقعی (ext4/xfs/btrfs...) خارج از مسیرهای سیستمی."""
+    for env in ("FLOW_DATA_DIR", "RAILWAY_VOLUME_MOUNT_PATH"):
+        v = os.environ.get(env, "").strip()
+        if v and _dir_writable(v):
+            return v
+    for cand in ("/data", "/var/data", "/persistent", "/mnt/data", "/mnt/volume", "/app/data", "/storage"):
+        if os.path.ismount(cand) and _dir_writable(cand):
+            return cand
+    try:
+        with open("/proc/mounts", encoding="utf-8") as f:
+            rows = [ln.split() for ln in f if ln.strip()]
+    except OSError:
+        return None
+    skip = ("/etc", "/dev", "/proc", "/sys", "/run", "/tmp", "/usr", "/bin", "/lib", "/boot")
+    for parts in rows:
+        if len(parts) < 3:
+            continue
+        mp, fstype = parts[1].replace("\\040", " "), parts[2]
+        if mp == "/" or mp.startswith(skip):
+            continue
+        if fstype in ("ext4", "ext3", "xfs", "btrfs", "zfs", "virtiofs", "fuse.rclone") and _dir_writable(mp):
+            return mp
+    return None
+
+
+def _default_live_dir() -> str:
+    # ۱) ولوم دائمی (خودکار)  ۲) زیرپوشهٔ live کنار کوکی‌ها  ۳) /tmp فقط به‌عنوان آخرین چاره
+    vol = _find_persistent_volume()
+    if vol:
+        cand = os.path.join(vol, "flow_live")
+        if _dir_writable(cand):
+            return cand
+    cand = os.path.join(COOKIES_DIR, "live")
+    if _dir_writable(cand):
+        return cand
+    return os.path.join(tempfile.gettempdir(), "flow_cookies_live")
 
 
 LIVE_DIR = os.environ.get("LIVE_COOKIES_DIR") or _default_live_dir()
@@ -2355,6 +2395,8 @@ class _GenTracker:
                         return
                 if self.ids:
                     continue
+                if "/project/" not in page.url:   # خانه = فقط thumbnail پروژه‌ها، نه عکس تولیدشده
+                    continue
                 self._dom_add(await _dom_image_urls(page), "DOM")
         except asyncio.CancelledError:
             raise
@@ -2649,6 +2691,16 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
             await _goto_settled(page, _project_url(acct))
             await page.wait_for_timeout(PROJECT_SETTLE_MS)
     await _simulate_human_activity(page)
+
+    # Flow (Angular) ممکن است بعد از settle هم client-side به صفحهٔ خانه برگردد؛ در خانه کادر پرامپت
+    # وجود ندارد و ریلودِ page.url هم فایده‌ای ندارد. اینجا قبل از submit مطمئن می‌شویم داخل پروژه‌ایم.
+    await page.wait_for_timeout(1500)
+    if not acct.project_id or acct.project_id not in page.url:
+        log.warning("[%s] [GEN-UI] صفحه داخل پروژه نیست (url=%s) → ساخت/ورود پروژهٔ جدید", acct.id, page.url)
+        try:
+            await _rotate_project(acct, "page is on home, not inside a project")
+        except RuntimeError as exc:
+            raise _AccountDown(f"not inside a project (url={page.url}); rotate failed: {exc}") from exc
 
     loop = asyncio.get_running_loop()
     fut: "asyncio.Future[PlaywrightResponse]" = loop.create_future()
@@ -3257,7 +3309,10 @@ def _storage_boot_check() -> None:
             "(مثلاً /data/flow_live).", LIVE_DIR,
         )
     if not os.environ.get("LIVE_COOKIES_DIR"):
-        log.warning("[STORAGE] LIVE_COOKIES_DIR ست نشده؛ پیش‌فرض (%s) معمولاً روی volume نیست.", LIVE_DIR)
+        if LIVE_DIR.startswith(tempfile.gettempdir()):
+            log.warning("[STORAGE] ولوم دائمی پیدا نشد؛ LIVE_DIR=%s موقتی است. LIVE_COOKIES_DIR را روی مسیر mount ولوم بگذار.", LIVE_DIR)
+        else:
+            log.info("[STORAGE] LIVE_DIR خودکار انتخاب شد: %s", LIVE_DIR)
 
 
 # ---------------------------------------------------------------------------
