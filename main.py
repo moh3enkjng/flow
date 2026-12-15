@@ -1850,6 +1850,53 @@ POLL_RPC_ID = "iFxMud"
 GEN_SETTLE_S = float(os.environ.get("FLOW_GEN_SETTLE_S", "5"))   # بعد از اولین عکس، برای بقیه صبر کن
 _LH3_IMG_RE = re.compile(r"https://lh3\.googleusercontent\.com/asb/[A-Za-z0-9_-]+")
 
+# UI جدیدتر Flow یک «ایجنت چت» است: پرامپت به‌جای batchexecute/Z9cAtf از طریق استریم
+# webchannel (…/v1/flowCreationAgent/…) می‌رود، پس Z9cAtf هیچ‌وقت دیده نمی‌شود
+# (submitted=False ids=0) در حالی که عکس‌ها واقعاً ساخته می‌شوند. دو مسیر جایگزین:
+#   ۱) شنود پاسخ flowCreationAgent و iFxMud بدون نیاز به Z9cAtf (فیلتر با پرامپت + زمان)
+#   ۲) fallback روی DOM: عکس‌های جدیدِ صفحه نسبت به baseline قبل از submit
+AGENT_URL_FRAG = "flowCreationAgent"
+DOM_POLL_S = float(os.environ.get("FLOW_DOM_POLL_S", "2"))
+DOM_SETTLE_S = float(os.environ.get("FLOW_DOM_SETTLE_S", "8"))     # بعد از آخرین عکسِ جدید
+DOM_MAX_IMAGES = int(os.environ.get("FLOW_DOM_MAX_IMAGES", "4"))
+_DOM_IMG_JS = """() => {
+  const out = [];
+  const ok = (u) => u && /googleusercontent\\.com\\/asb\\/|flow-content\\.google\\/image\\//.test(u);
+  document.querySelectorAll('img').forEach(i => { const u = i.currentSrc || i.src; if (ok(u)) out.push(u); });
+  document.querySelectorAll('[style*="url("]').forEach(e => {
+    const m = /url\\(["']?([^"')]+)/.exec(e.getAttribute('style') || '');
+    if (m && ok(m[1])) out.push(m[1]);
+  });
+  return out;
+}"""
+
+
+async def _dom_image_urls(page: Page) -> list[str]:
+    """همهٔ آدرس عکس‌های Flow که الان در DOM (همهٔ فریم‌ها) هستند، بدون تکرار و به ترتیب DOM."""
+    raws: list[str] = []
+    for fr in list(page.frames):
+        try:
+            raws.extend(await fr.evaluate(_DOM_IMG_JS) or [])
+        except PlaywrightError:
+            continue
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in raws:
+        m = _LH3_IMG_RE.search(u) or _FLOW_IMG_RE.search(u)
+        if m and m.group(0) not in seen:
+            seen.add(m.group(0))
+            out.append(m.group(0))
+    return out
+
+
+def _item_ts(item: list) -> Optional[float]:
+    """زمان ساخت آیتم (META[0][0]) به ثانیه؛ اگر قابل‌خواندن نبود None."""
+    try:
+        v = float(item[5][0][0])
+    except (IndexError, TypeError, ValueError):
+        return None
+    return v / 1000.0 if v > 1e12 else v
+
 
 def _gen_items(inner: Any) -> list[list]:
     """inner[0] = لیست آیتم‌ها؛ فقط آیتم‌هایی که با UUID شروع می‌شوند."""
@@ -1888,11 +1935,82 @@ class _GenTracker:
         self.statuses: dict[str, int] = {}
         self.fut: "asyncio.Future[tuple[str, Any]]" = loop.create_future()
         self._settle: Optional[asyncio.TimerHandle] = None
+        self.wall_t0 = time.time()
+        self.loose = False                     # ids از iFxMud (نه Z9cAtf) آمده‌اند → همیشه با settle ببند
+        self.agent_seen = False
+        self.dom_baseline: set[str] = set()
+        self.dom_urls: list[str] = []
+        self._dom_task: Optional["asyncio.Task[None]"] = None
+        self._dom_settle: Optional[asyncio.TimerHandle] = None
 
     def summary(self) -> str:
-        return f"submitted={bool(self.ids)} ids={len(self.ids)} done={len(self.urls)} statuses={self.statuses}"
+        return (
+            f"submitted={bool(self.ids)} ids={len(self.ids)} done={len(self.urls)} "
+            f"statuses={self.statuses} agent={self.agent_seen} dom_new={len(self.dom_urls)}"
+        )
+
+    # --- fallback مبتنی بر DOM / ایجنت ------------------------------------------
+    def start_dom_watch(self, page: Page, baseline: set[str]) -> None:
+        self.dom_baseline = set(baseline)
+        self._dom_task = self.loop.create_task(self._dom_watch(page))
+
+    def _dom_add(self, urls: list[str], src: str) -> None:
+        fresh = [u for u in urls if u not in self.dom_baseline and u not in self.dom_urls]
+        if not fresh or self.fut.done():
+            return
+        self.dom_urls.extend(fresh)
+        log.info("[%s] [GEN-UI] %d عکس جدید از %s (جمع=%d)", self.acct_id, len(fresh), src, len(self.dom_urls))
+        if self._dom_settle is not None:
+            self._dom_settle.cancel()
+        self._dom_settle = self.loop.call_later(DOM_SETTLE_S, self._dom_ok)
+
+    def _dom_ok(self) -> None:
+        if self.ids:            # مسیر RPC کار می‌کند؛ دخالت نکن
+            return
+        if self.dom_urls:
+            self._finish("ok", self.dom_urls[:DOM_MAX_IMAGES])
+
+    async def _dom_watch(self, page: Page) -> None:
+        try:
+            while not self.fut.done():
+                await asyncio.sleep(DOM_POLL_S)
+                if page.is_closed():
+                    return
+                if self.ids:
+                    continue
+                self._dom_add(await _dom_image_urls(page), "DOM")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — fallback نباید سرویس را بیندازد
+            log.warning("[%s] [GEN-UI] dom watch error: %s", self.acct_id, exc)
+
+    async def _on_agent(self, resp: PlaywrightResponse) -> None:
+        try:
+            text = await asyncio.wait_for(resp.text(), timeout=UI_GEN_TIMEOUT_MS / 1000)
+        except (asyncio.TimeoutError, PlaywrightError):
+            return
+        log.info("[%s] [GEN-UI] flowCreationAgent status=%d len=%d", self.acct_id, resp.status, len(text))
+        if resp.status == 429:
+            return self._finish("err", _QuotaError("HTTP 429 from Flow agent"))
+        if resp.status in (401, 403):
+            return self._finish("err", _AuthError(f"Flow session rejected (HTTP {resp.status})"))
+        found = list(dict.fromkeys(_LH3_IMG_RE.findall(_unescape_flow_json(text))))
+        if found and not self.ids:
+            self._dom_add(found, "flowCreationAgent")
+
+    def _is_mine(self, item: list) -> bool:
+        if self.prompt_norm not in " ".join(" ".join(t.split()) for t in _walk_strings(item)):
+            return False
+        ts = _item_ts(item)
+        if ts is not None:
+            return ts >= self.wall_t0 - 60
+        return _item_status(item) == 2          # زمان نامعلوم: فقط «در حال ساخت» قطعاً تازه است
 
     def close(self) -> None:
+        if self._dom_task is not None:
+            self._dom_task.cancel()
+        if self._dom_settle is not None:
+            self._dom_settle.cancel()
         if self._settle is not None:
             self._settle.cancel()
         if not self.fut.done():
@@ -1901,6 +2019,8 @@ class _GenTracker:
     def _finish(self, kind: str, payload: Any) -> None:
         if self._settle is not None:
             self._settle.cancel()
+        if self._dom_settle is not None:
+            self._dom_settle.cancel()
         if not self.fut.done():
             self.fut.set_result((kind, payload))
 
@@ -1917,7 +2037,7 @@ class _GenTracker:
             url = _item_image_url(it)
             if url:
                 self.urls.setdefault(wf, url)
-        if self.ids and all(i in self.urls for i in self.ids):
+        if self.ids and not self.loose and all(i in self.urls for i in self.ids):
             self._ok()
         elif self.urls and self._settle is None:
             self._settle = self.loop.call_later(GEN_SETTLE_S, self._ok)
@@ -1929,11 +2049,15 @@ class _GenTracker:
                 return
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(resp.url).query)
             rpc = ",".join(qs.get("rpcids", [])).split(",")
+            if AGENT_URL_FRAG in resp.url:
+                self.agent_seen = True
+                self.loop.create_task(self._on_agent(resp))
+                return
             if SUBMIT_RPC_ID in rpc and not self.ids:
                 if MATCH_PROMPT_IN_RPC and not _payload_has_prompt(req.post_data, self.prompt_norm):
                     return
                 self.loop.create_task(self._on_submit(resp))
-            elif POLL_RPC_ID in rpc and self.ids:
+            elif POLL_RPC_ID in rpc:
                 self.loop.create_task(self._on_poll(resp))
         except Exception:
             pass
@@ -1972,7 +2096,18 @@ class _GenTracker:
             body = _strip_xssi(await resp.text())
         except PlaywrightError:
             return
-        mine = [it for it in _gen_items(_parse_batch_rpc(body, POLL_RPC_ID)) if it[0] in self.ids]
+        items = _gen_items(_parse_batch_rpc(body, POLL_RPC_ID))
+        if self.ids and not self.loose:
+            mine = [it for it in items if it[0] in self.ids]
+        else:
+            # UI ایجنت: Z9cAtf نداریم؛ آیتم‌های تازه با همین پرامپت را از خودِ iFxMud برمی‌داریم
+            mine = [it for it in items if it[0] in self.ids or self._is_mine(it)]
+            new_ids = [it[0] for it in mine if it[0] not in self.ids]
+            if new_ids:
+                if not self.ids:
+                    log.info("[%s] [GEN-UI] iFxMud بدون Z9cAtf: %d workflow تازه پیدا شد", self.acct_id, len(new_ids))
+                self.loose = True
+                self.ids.extend(new_ids)
         if mine:
             self._absorb(mine)
 
@@ -2100,6 +2235,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     resp: Optional[PlaywrightResponse] = None
     trk: Optional[tuple[str, Any]] = None
     try:
+        tracker.start_dom_watch(page, set(await _dom_image_urls(page)))
         await _submit_prompt(page, prompt, acct.id)
         done, _pending = await asyncio.wait(
             {fut, tracker.fut}, timeout=UI_GEN_TIMEOUT_MS / 1000, return_when=asyncio.FIRST_COMPLETED
