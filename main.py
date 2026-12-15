@@ -3235,6 +3235,7 @@ MAX_BODY_BYTES = int(
 
 @app.middleware("http")
 async def _body_size_cap(request: Request, call_next):
+    _remember_public_base(request)
     length = request.headers.get("content-length")
     if length:
         try:
@@ -3246,6 +3247,121 @@ async def _body_size_cap(request: Request, call_next):
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "invalid content-length"})
     return await call_next(request)
+
+
+# ---------------------------------------------------------------------------
+# پروکسی عکس — آدرس‌های https://flow.google.com/asb/<token> بدون کوکیِ نشست دانلود نمی‌شوند
+# (ربات «جواب داد ولی دانلود عکس ناموفق بود»). سرویس عکس را با کوکی‌های همان اکانت
+# (context.request) برمی‌دارد، در حافظه نگه می‌دارد و به‌جایش آدرس عمومیِ خودش را برمی‌گرداند:
+#   image_url → {PUBLIC}/img/<id>   (id تصادفی ۱۲۸بیتی؛ بدون هدر توکن قابل‌دانلود)
+#   source_url(s) → آدرس اصلی Flow.   FLOW_IMG_PROXY=0 خاموشش می‌کند.
+#   FLOW_PUBLIC_URL (مثلاً https://my-app.onrender.com) اگر پشت پروکسی آدرس درست تشخیص داده نشد.
+# ---------------------------------------------------------------------------
+IMG_PROXY_ON = os.environ.get("FLOW_IMG_PROXY", "1").strip() != "0"
+PUBLIC_URL_ENV = os.environ.get("FLOW_PUBLIC_URL", "").strip().rstrip("/")
+IMG_CACHE_TTL_S = float(os.environ.get("FLOW_IMG_TTL_S", "3600"))
+IMG_CACHE_MAX_ITEMS = int(os.environ.get("FLOW_IMG_CACHE_MAX", "60"))
+IMG_CACHE_MAX_BYTES = int(os.environ.get("FLOW_IMG_CACHE_MAX_BYTES", str(120 * 1024 * 1024)))
+_IMG_CACHE: "OrderedDict[str, tuple[float, bytes, str]]" = OrderedDict()
+_PUBLIC_BASE = PUBLIC_URL_ENV
+_IMG_FETCH_HOSTS = ("flow.google.com", "googleusercontent.com", "flow-content.google")
+
+
+def _remember_public_base(request: Request) -> None:
+    global _PUBLIC_BASE
+    if PUBLIC_URL_ENV:
+        return
+    try:
+        h = request.headers
+        host = (h.get("x-forwarded-host") or h.get("host") or "").split(",")[0].strip()
+        proto = (h.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+        if host and not host.startswith(("127.", "localhost", "0.0.0.0")):
+            _PUBLIC_BASE = f"{proto}://{host}"
+        elif host and not _PUBLIC_BASE:
+            _PUBLIC_BASE = f"{proto}://{host}"
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _img_cache_gc() -> None:
+    now = time.monotonic()
+    for k in [k for k, v in _IMG_CACHE.items() if now - v[0] > IMG_CACHE_TTL_S]:
+        _IMG_CACHE.pop(k, None)
+    total = sum(len(v[1]) for v in _IMG_CACHE.values())
+    while _IMG_CACHE and (len(_IMG_CACHE) > IMG_CACHE_MAX_ITEMS or total > IMG_CACHE_MAX_BYTES):
+        _, (_, data, _) = _IMG_CACHE.popitem(last=False)
+        total -= len(data)
+
+
+async def _fetch_image_bytes(acct: Account, url: str) -> tuple[bytes, str]:
+    ctx = acct.context
+    if ctx is None:
+        raise RuntimeError("context موجود نیست")
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    if not any(host == h or host.endswith("." + h) for h in _IMG_FETCH_HOSTS):
+        raise RuntimeError(f"هاست غیرمجاز: {host}")
+    resp = await ctx.request.get(url, headers={"Referer": FLOW_ORIGIN + "/"}, timeout=30_000)
+    try:
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        data = await resp.body()
+    finally:
+        with suppress(Exception):
+            await resp.dispose()
+    if not data or (ctype and not ctype.startswith("image/")):
+        raise RuntimeError(f"پاسخ عکس نیست (type={ctype or '?'} len={len(data or b'')})")
+    return data, ctype or "image/jpeg"
+
+
+async def _proxy_images(res: dict[str, Any]) -> dict[str, Any]:
+    """image_url/image_urls را به آدرس /img/<id> سرویس تبدیل می‌کند (idempotent). خطا → آدرس اصلی می‌ماند."""
+    if not IMG_PROXY_ON or not isinstance(res, dict) or not res.get("image_url") or res.get("proxied"):
+        return res
+    if not _PUBLIC_BASE:
+        res["proxy_error"] = "public base url unknown; set FLOW_PUBLIC_URL"
+        return res
+    acct = state.get(str(res.get("account_id") or "")) or next(
+        (a for a in state.accounts if a.context is not None), None
+    )
+    if acct is None:
+        return res
+    urls = list(res.get("image_urls") or [res["image_url"]])
+    out: list[str] = []
+    errors: list[str] = []
+    for u in urls:
+        try:
+            data, ctype = await _fetch_image_bytes(acct, u)
+            _img_cache_gc()
+            iid = secrets.token_hex(16)
+            _IMG_CACHE[iid] = (time.monotonic(), data, ctype)
+            out.append(f"{_PUBLIC_BASE}/img/{iid}")
+            log.info("[%s] [IMG-PROXY] %d بایت (%s) ← %s", acct.id, len(data), ctype, u[:70])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{type(exc).__name__}: {str(exc)[:100]}")
+            log.warning("[%s] [IMG-PROXY] دانلود با کوکی ناموفق (%s): %s", acct.id, u[:70], exc)
+            out.append(u)
+    if errors:
+        res["proxy_error"] = "; ".join(errors)[:300]
+    if len(out) != len(urls) or all(o == u for o, u in zip(out, urls)):
+        return res
+    res["source_url"] = res["image_url"]
+    res["source_urls"] = urls
+    res["image_url"] = out[0]
+    if res.get("image_urls"):
+        res["image_urls"] = out
+    res["proxied"] = True
+    return res
+
+
+@app.get("/img/{image_id}", summary="عکس تولیدشده (پروکسی‌شده با کوکی اکانت)")
+async def serve_image(image_id: str) -> Response:
+    hit = _IMG_CACHE.get(image_id)
+    if hit is None or time.monotonic() - hit[0] > IMG_CACHE_TTL_S:
+        _IMG_CACHE.pop(image_id, None)
+        raise HTTPException(status_code=404, detail="image expired or unknown")
+    return Response(content=hit[1], media_type=hit[2],
+                    headers={"Cache-Control": "private, max-age=3600"})
 
 
 def _all_unavailable(failures: list[tuple[str, str, str]]) -> HTTPException:
@@ -3315,7 +3431,7 @@ async def generate_image(req: GenerateRequest) -> dict[str, Any]:
     pn = " ".join((req.prompt or "").split())
     hit = _late_get(pn)
     if hit:
-        return dict(hit)
+        return await _proxy_images(dict(hit))
     if pn in _INFLIGHT_GENS:
         # همین پرامپت همین الان در حال تولید است (تکرارِ ربات بعد از ۵۰۴) → منتظر نتیجه بمان
         deadline = time.monotonic() + FLOW_INFLIGHT_WAIT_S
@@ -3323,10 +3439,10 @@ async def generate_image(req: GenerateRequest) -> dict[str, Any]:
             await asyncio.sleep(1.0)
             hit = _late_get(pn)
             if hit:
-                return dict(hit)
+                return await _proxy_images(dict(hit))
         hit = _late_get(pn)
         if hit:
-            return dict(hit)
+            return await _proxy_images(dict(hit))
         if pn in _INFLIGHT_GENS:
             raise HTTPException(
                 status_code=504,
@@ -3337,8 +3453,8 @@ async def generate_image(req: GenerateRequest) -> dict[str, Any]:
     try:
         res = await _dispatch(req, _run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
         if isinstance(res, dict) and res.get("image_url") and time.monotonic() - _t0 > FLOW_SLOW_CACHE_S:
-            _LATE_RESULTS[pn] = (time.monotonic(), {**res, "late": True})
-        return res
+            _LATE_RESULTS[pn] = (time.monotonic(), {**res, "late": True})   # آدرس اصلی کش می‌شود؛ پروکسی هر بار تازه
+        return await _proxy_images(res)
     finally:
         if _INFLIGHT_GENS.get(pn) == _t0:
             _INFLIGHT_GENS.pop(pn, None)
@@ -3369,6 +3485,7 @@ async def _run_job(job_id: str, req: GenerateRequest) -> None:
     try:
         res = await _dispatch(req, _run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
         if isinstance(res, dict) and res.get("image_url"):
+            res = await _proxy_images(res)
             job.update(status="success", result=res)
         else:
             job.update(status="error", http_status=502, detail=f"no image in result: {str(res)[:200]}")
@@ -3459,7 +3576,7 @@ async def edit_image(req: EditRequest) -> dict[str, Any]:
         await _clean_b64(x, f"extra_images_b64[{i}]")
         for i, x in enumerate(req.extra_images_b64[:EDIT_MAX_REFS])
     ]
-    return await _dispatch(req, _run_edit_pipeline)
+    return await _proxy_images(await _dispatch(req, _run_edit_pipeline))
 
 
 # ---------------------------------------------------------------------------
