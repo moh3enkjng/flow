@@ -439,7 +439,7 @@ SUBMIT_SELECTOR = os.environ.get(
     f'button[aria-label*="send" i], button[aria-label*="generate" i], '
     f'button:has(svg):right-of({_PLACEHOLDER_CSS}):near({_PLACEHOLDER_CSS}, 160)',
 ).strip()
-_SUBMIT_NAME_RE = re.compile(r"^\s*(generate|create|send|submit)\s*$", re.IGNORECASE)
+_SUBMIT_NAME_RE = re.compile(r"^\s*(generate|create|send|submit|start generation)\s*$", re.IGNORECASE)
 # Only accept the RPC whose payload carries this prompt (1 = on). Turn off if Flow rewrites prompts.
 MATCH_PROMPT_IN_RPC = os.environ.get("FLOW_MATCH_PROMPT", "1").strip() != "0"
 # NEED: exact safety-refusal wording. Recipe: send a prompt that trips the filter with
@@ -1594,6 +1594,9 @@ async def _rotate_project(acct: Account, reason: str) -> str:
 # Session open / keepalive / lifecycle
 # ---------------------------------------------------------------------------
 
+_NOTIFY_WARNED = False
+
+
 def _notify_telegram_sync(text: str) -> bool:
     """پیام را مستقیم به ادمین در تلگرام می‌فرستد (اختیاری؛ با env). ربات اصلی هم از /health خبر می‌گیرد."""
     token = ""
@@ -1603,6 +1606,11 @@ def _notify_telegram_sync(text: str) -> bool:
             break
     chat = (os.environ.get("FLOW_NOTIFY_CHAT_ID", "") or os.environ.get("ADMIN_ID", "")).strip()
     if not token or not chat:
+        global _NOTIFY_WARNED
+        if not _NOTIFY_WARNED:
+            _NOTIFY_WARNED = True
+            log.warning("[NOTIFY] ارسال مستقیم به تلگرام خاموش است: BOT_TOKEN(یا FLOW_NOTIFY_BOT_TOKEN) و ADMIN_ID(یا FLOW_NOTIFY_CHAT_ID) روی خودِ سرویس ست نیست. "
+                        "(توکن ربات فقط در پروسهٔ ربات بود؟) خروجی کاوش در /debug/info → count_probe و recent_logs می‌آید.")
         return False
     try:
         import urllib.request
@@ -1719,8 +1727,13 @@ def _load_fingerprint(acct: Account) -> dict[str, Any]:
         with open(acct.fp_path, encoding="utf-8") as f:
             fp = json.load(f)
         if isinstance(fp, dict) and fp.get("ua"):
-            log.info("[%s] [FP] فینگرپرینت ثابت از %s (ua=%.60s)", acct.id, os.path.basename(acct.fp_path), fp["ua"])
-            return fp
+            if FLOW_USER_AGENT and fp["ua"] != FLOW_USER_AGENT:
+                # FLOW_USER_AGENT عوض شده (مثلاً به UA آیفون) → فینگرپرینت قدیمی دور ریخته و دوباره ساخته می‌شود
+                log.warning("[%s] [FP] FLOW_USER_AGENT با fp.json فرق دارد؛ فینگرپرینت دوباره ساخته می‌شود.", acct.id)
+                fp = {}
+            else:
+                log.info("[%s] [FP] فینگرپرینت ثابت از %s (ua=%.60s)", acct.id, os.path.basename(acct.fp_path), fp["ua"])
+                return fp
     except (OSError, ValueError):
         pass
 
@@ -2090,6 +2103,7 @@ IMAGE_COUNT = max(1, min(4, int(os.environ.get("FLOW_IMAGE_COUNT", "1") or "1"))
 class GenerateRequest(BaseModel):
     prompt: str
     aspect_ratio: int = Field(default=1, ge=1, le=5)
+    aspect: Optional[str] = None      # "auto" | "16:9" | ... (اولویت بر aspect_ratio)
     seed: Optional[int] = None
 
 
@@ -2101,6 +2115,7 @@ class EditRequest(BaseModel):
     filename: str = "IMG_0001.jpeg"
     extra_images_b64: list[str] = Field(default_factory=list)
     aspect_ratio: int = Field(default=1, ge=1, le=5)
+    aspect: Optional[str] = None      # "auto" = هم‌اندازهٔ عکس ورودی (نزدیک‌ترین نسبت شناخته‌شده)
     seed: Optional[int] = None
     count: int = Field(default=1, ge=1, le=4)
     thinking_level: str = "high"
@@ -2162,7 +2177,8 @@ async def _run_pipeline_rpc(acct: Account, req: GenerateRequest) -> dict[str, An
 
     # ── 5. seed و aspect ─────────────────────────────────────────────
     seed = req.seed if req.seed is not None else random.randint(100_000_000, 999_999_999)
-    aspect_val = req.aspect_ratio
+    _ratio = await _resolve_aspect(req, acct.id)
+    aspect_val = ASPECT_MAP.get(_ratio or "", req.aspect_ratio)
     pid = acct.project_id
     prompt = req.prompt.strip()
 
@@ -2397,7 +2413,7 @@ async def _wait_prompt_field(page: Page):
     raise PlaywrightTimeout("prompt field not visible after reload")
 
 
-_COUNT_IN_TEXT_RE = re.compile(r"\bx\s?([1-4])\b", re.IGNORECASE)
+_COUNT_IN_TEXT_RE = re.compile(r"\b(?:x\s?([1-4])|([1-4])\s?x)\b", re.IGNORECASE)   # «x2» یا «2x»
 
 
 _BTN_DUMP_SENT: set[str] = set()
@@ -2414,48 +2430,285 @@ async def _read_count_pill(page: Page) -> tuple[Optional[Any], Optional[int]]:
                 continue
             m = _COUNT_IN_TEXT_RE.search(await el.inner_text(timeout=1_500))
             if m:
-                return el, int(m.group(1))
+                return el, int(m.group(1) or m.group(2))
     return None, None
 
 
-async def _ensure_image_count(page: Page, acct_id: str = "") -> bool:
-    """شمارندهٔ x1..x4 فلو را روی IMAGE_COUNT می‌گذارد (اگر از قبل درست بود هیچ کلیکی نمی‌زند).
-    هرگز خطا نمی‌دهد؛ True = عدد درست است."""
+# ---------------------------------------------------------------------------
+# انتخاب خودکار نسبت تصویر (AI): قبل از ساخت، از روی پرامپت تصمیم می‌گیرد.
+#   FLOW_AUTO_ASPECT=1 (پیش‌فرض): اگر ربات aspect نفرستد (یا aspect_ratio پیش‌فرض ۱ باشد) خودکار انتخاب می‌شود.
+#   درخواست می‌تواند "aspect": "auto" یا "aspect": "9:16" بفرستد؛ "1:1" صریح همیشه رعایت می‌شود.
+#   موتور تصمیم: Claude (ANTHROPIC_API_KEY، مدل FLOW_ASPECT_MODEL) → اگر نبود/خطا: heuristic کلیدواژه‌ای → در نهایت بدون تغییر.
+# ---------------------------------------------------------------------------
+UI_ASPECTS = ("8:1", "4:1", "21:9", "16:9", "3:2", "4:3", "5:4", "1:1", "4:5", "3:4", "2:3", "9:16", "1:4", "1:8")
+AUTO_ASPECT_ON = os.environ.get("FLOW_AUTO_ASPECT", "1").strip() != "0"
+ASPECT_LLM_MODEL = os.environ.get("FLOW_ASPECT_MODEL", "claude-haiku-5-5").strip()
+ASPECT_LLM_KEY = (os.environ.get("FLOW_ASPECT_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+ASPECT_LLM_TIMEOUT_S = float(os.environ.get("FLOW_ASPECT_TIMEOUT_S", "8"))
+_ASPECT_SYSTEM = (
+    "You pick the best aspect ratio for ONE image-generation prompt. Allowed ratios: "
+    "8:1 wide banner, 4:1 panoramic, 21:9 cinematic, 16:9 widescreen, 3:2 photo, 4:3 TV, 5:4 print, "
+    "1:1 square/profile, 4:5 social portrait, 3:4 portrait, 2:3 poster, 9:16 stories/phone wallpaper, "
+    "1:4 tall banner, 1:8 skyscraper. Guidance: one standing/full-body person or portrait -> 3:4 or 2:3; "
+    "phone wallpaper, reels, stories -> 9:16; landscapes, cityscapes, vehicles, wide scenes, groups -> 16:9 or 3:2; "
+    "cinematic/movie scenes -> 21:9; panorama -> 4:1; website header/banner -> 8:1; "
+    "avatar, logo, icon, product on plain background, single object centered -> 1:1; Instagram post -> 4:5; "
+    "poster/book cover -> 2:3. If the prompt states a size or ratio, use it. "
+    "The prompt may be in any language (e.g. Persian). Reply with ONLY the ratio, e.g. 16:9."
+)
+_ASPECT_RE = re.compile(r"(?<![\d:])(" + "|".join(re.escape(a) for a in UI_ASPECTS) + r")(?![\d:])")
+
+_HEUR: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"wallpaper|story|stories|reel|tiktok|phone screen|والپیپر|استوری|ریلز|پس.?زمینه.?موبایل", re.I), "9:16"),
+    (re.compile(r"banner|header|cover photo|بنر|هدر", re.I), "8:1"),
+    (re.compile(r"panoram|پانوراما", re.I), "4:1"),
+    (re.compile(r"cinematic|movie|film still|سینمایی|فیلم", re.I), "21:9"),
+    (re.compile(r"poster|book cover|پوستر|جلد", re.I), "2:3"),
+    (re.compile(r"instagram|اینستا", re.I), "4:5"),
+    (re.compile(r"logo|icon|avatar|profile pic|sticker|لوگو|آیکون|آواتار|پروفایل|استیکر", re.I), "1:1"),
+    (re.compile(r"portrait|selfie|full.?body|standing|woman|girl|man |boy |person|model\b|پرتره|سلفی|ایستاده|دختر|پسر|زن |مرد |آدم", re.I), "3:4"),
+    (re.compile(r"landscape|scenery|city|street|car|truck|mountain|beach|forest|room|interior|sunset|منظره|شهر|خیابان|ماشین|کوه|دریا|جنگل|اتاق|غروب", re.I), "16:9"),
+]
+
+
+def _heuristic_aspect(prompt: str) -> Optional[str]:
+    for rx, ratio in _HEUR:
+        if rx.search(prompt):
+            return ratio
+    return None
+
+
+def _llm_aspect_sync(prompt: str) -> Optional[str]:
+    import urllib.request
+    body = json.dumps({
+        "model": ASPECT_LLM_MODEL, "max_tokens": 12, "system": _ASPECT_SYSTEM,
+        "messages": [{"role": "user", "content": prompt[:1500]}],
+    }).encode()
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages", data=body, method="POST",
+        headers={"x-api-key": ASPECT_LLM_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=ASPECT_LLM_TIMEOUT_S) as resp:
+        data = json.loads(resp.read().decode())
+    text = "".join(b.get("text", "") for b in data.get("content", []) if isinstance(b, dict))
+    m = _ASPECT_RE.search(text)
+    return m.group(1) if m else None
+
+
+def _fields_set(req: Any) -> set[str]:
+    return set(getattr(req, "model_fields_set", None) or getattr(req, "__fields_set__", set()) or set())
+
+
+async def _resolve_aspect(req: Any, acct_id: str = "") -> Optional[str]:
+    """نسبت نهایی به‌صورت رشته (مثلاً '16:9') یا None = دست نزن. نتیجه روی req.aspect کش می‌شود (failover دوباره تصمیم نگیرد)."""
+    a = (req.aspect or "").strip().lower()
+    if a == "keep":
+        return None
+    if a and a != "auto":
+        return a if a in UI_ASPECTS else None
+    explicit_int = "aspect_ratio" in _fields_set(req) and req.aspect_ratio != 1
+    if a != "auto" and (not AUTO_ASPECT_ON or explicit_int):
+        inv = {v: k for k, v in ASPECT_MAP.items()}
+        return inv.get(req.aspect_ratio) if explicit_int else None
+    decided: Optional[str] = None
+    src = "heuristic"
+    if ASPECT_LLM_KEY:
+        try:
+            decided = await asyncio.to_thread(_llm_aspect_sync, req.prompt)
+            src = f"llm:{ASPECT_LLM_MODEL}"
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] [ASPECT] LLM ناموفق (%s)؛ heuristic", acct_id, str(exc)[:100])
+    if not decided:
+        decided = _heuristic_aspect(req.prompt)
+        src = "heuristic"
+    log.info("[%s] [GEN-UI] [ASPECT] انتخاب خودکار: %s (%s)", acct_id, decided or "بدون تغییر", src)
+    req.aspect = decided or "keep"
+    return decided
+
+
+def _nearest_known_aspect_val(b64: str) -> Optional[int]:
+    """برای ادیت: نزدیک‌ترین نسبت شناخته‌شدهٔ RPC (ASPECT_MAP) به ابعاد عکس ورودی."""
+    try:
+        import math
+        from io import BytesIO
+        from PIL import Image as _PILImage
+        w, h = _PILImage.open(BytesIO(base64.b64decode(b64))).size
+        if not w or not h:
+            return None
+        def _d(item: tuple[str, int]) -> float:
+            a, b = item[0].split(":")
+            return abs(math.log(w / h) - math.log(int(a) / int(b)))
+        return min(ASPECT_MAP.items(), key=_d)[1]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_ASPECT_DD_JS = """() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  document.querySelectorAll('[data-cc-aspect]').forEach(e => e.removeAttribute('data-cc-aspect'));
+  const roots = [...document.querySelectorAll('.cdk-overlay-container, [class*=overlay-container]')];
+  for (const r of (roots.length ? roots : [document.body])) {
+    const c = [...r.querySelectorAll('button,[role=combobox],[role=button],mat-select,[aria-haspopup]')].filter(e => {
+      const t = (e.innerText || '').replace(/\\s+/g, ' ').trim();
+      return vis(e) && t.length < 40 && /(^|\\s)\\d{1,2}:\\d{1,2}(\\s|$)/.test(t) && !/nano|banana|veo|imagen/i.test(t);
+    });
+    if (c.length) { c[0].setAttribute('data-cc-aspect', '1'); return (c[0].innerText || '').replace(/\\s+/g, ' ').trim(); }
+  }
+  return null;
+}"""
+
+
+async def _pick_aspect_in_popover(page: Page, acct_id: str, ratio: str) -> bool:
+    """داخل پاپ‌آپِ بازِ تنظیمات: لیست نسبت را باز می‌کند و ratio را می‌زند. هرگز خطا نمی‌دهد."""
+    try:
+        cur = await asyncio.wait_for(page.evaluate(_ASPECT_DD_JS), timeout=6)
+        if not cur:
+            log.warning("[%s] [GEN-UI] [ASPECT] منوی نسبت داخل پاپ‌آپ پیدا نشد", acct_id)
+            return False
+        if re.search(rf"(?<![\d:]){re.escape(ratio)}(?![\d:])", cur):
+            log.info("[%s] [GEN-UI] [ASPECT] از قبل %s است", acct_id, ratio)
+            return True
+        await page.locator('[data-cc-aspect="1"]').first.click(timeout=3_000)
+        await page.wait_for_timeout(600)
+        opt = page.get_by_text(re.compile(rf"^\s*{re.escape(ratio)}\b")).last
+        try:
+            await opt.click(timeout=3_000)
+        except Exception:  # noqa: BLE001
+            await opt.click(timeout=2_500, force=True)
+        await page.wait_for_timeout(500)
+        log.info("[%s] [GEN-UI] [ASPECT] %s → %s", acct_id, cur, ratio)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[%s] [GEN-UI] [ASPECT] تنظیم %s ناموفق: %s", acct_id, ratio, str(exc)[:140])
+        return False
+
+
+_COUNT_PROBE: dict[str, list[str]] = {}      # acct_id → خط‌های آخرین کاوش (در /debug/info بالای JSON می‌آید)
+_COUNT_SET_OK: set[str] = set()
+
+_PANEL_BTN_JS = """() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  const box = document.querySelector('[role=textbox][contenteditable=true], .ProseMirror');
+  if (!box) return [];
+  document.querySelectorAll('[data-cc-probe]').forEach(e => e.removeAttribute('data-cc-probe'));
+  const re = /setting|tune|preferences|options|config|default/i;
+  let root = box, cand = [];
+  for (let i = 0; i < 14 && root; i++) {
+    root = root.parentElement; if (!root) break;
+    cand = [...root.querySelectorAll('button,[role=button]')].filter(e => vis(e) &&
+      re.test((e.innerText || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '')));
+    if (cand.length) break;
+  }
+  cand.forEach((e, i) => e.setAttribute('data-cc-probe', String(i)));
+  return cand.map((e, i) => [i, (e.innerText || '').trim().slice(0, 30), e.getAttribute('aria-label'), e.outerHTML.slice(0, 160)]);
+}"""
+
+_POPUP_JS = """() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  const norm = (t) => (t || '').trim().replace(/\\s+/g, ' ');
+  const pops = [...document.querySelectorAll('[role=menu],[role=dialog],[role=listbox],[role=tooltip],[class*=popover],[class*=overlay-pane],[class*=cdk-overlay]')]
+    .filter(vis).map(e => norm(e.innerText).slice(0, 260)).filter(Boolean);
+  const opts = [...document.querySelectorAll('button,[role=button],[role=option],[role=menuitem],[role=radio],[role=tab],mat-button-toggle,li,div,span')]
+    .filter(e => vis(e) && e.children.length <= 2 && /^(x\\s?[1-4]|[1-4]\\s?x)$/i.test(norm(e.innerText)))
+    .map(e => [norm(e.innerText), e.tagName.toLowerCase(), e.getAttribute('role'), e.outerHTML.slice(0, 140)]);
+  return {pops: pops.slice(0, 3), opts: opts.slice(0, 10)};
+}"""
+
+
+def _probe_log(acct_id: str, line: str) -> None:
+    _COUNT_PROBE.setdefault(acct_id, []).append(line[:380])
+    log.info("[%s] [GEN-UI] [COUNT-PROBE] %s", acct_id, line[:330])
+
+
+async def _set_count_via_panel(page: Page, acct_id: str, want: int) -> bool:
+    """UI جدیدِ چت‌ایجنت: تعداد عکس داخل «تنظیمات» پنل چت است (نه کنار کادر پرامپت). چرخ‌دنده را باز می‌کند،
+    گزینهٔ x{want}/{want}x را می‌زند و هرچه دید را در لاگ [COUNT-PROBE] می‌نویسد. هرگز خطا نمی‌دهد."""
+    if acct_id in _COUNT_SET_OK:
+        return True
+    _COUNT_PROBE[acct_id] = []
+    try:
+        btns = await asyncio.wait_for(page.evaluate(_PANEL_BTN_JS), timeout=8) or []
+        _probe_log(acct_id, f"settings-like buttons in panel: {len(btns)}")
+        for b in btns[:3]:
+            _probe_log(acct_id, f"btn#{b[0]} text={b[1]!r} aria={b[2]!r} html={b[3]}")
+        for b in btns[:3]:
+            with suppress(Exception):
+                await page.locator(f'[data-cc-probe="{b[0]}"]').first.click(timeout=3_000)
+            await page.wait_for_timeout(800)
+            info = await asyncio.wait_for(page.evaluate(_POPUP_JS), timeout=8) or {}
+            for t in info.get("pops", []):
+                _probe_log(acct_id, f"popup: {t}")
+            for o in info.get("opts", []):
+                _probe_log(acct_id, f"opt: {o}")
+            opt = page.get_by_text(re.compile(rf"^\s*(?:x\s?{want}|{want}\s?x)\s*$", re.IGNORECASE)).first
+            try:
+                await opt.click(timeout=2_500)
+                _probe_log(acct_id, f"کلیک روی گزینهٔ {want}x انجام شد")
+                await page.wait_for_timeout(500)
+                with suppress(Exception):
+                    await page.keyboard.press("Escape")
+                _COUNT_SET_OK.add(acct_id)
+                return True
+            except Exception:  # noqa: BLE001
+                with suppress(Exception):
+                    await page.keyboard.press("Escape")
+                await page.wait_for_timeout(300)
+        _probe_log(acct_id, "گزینهٔ تعداد پیدا نشد (HTML بالا را بفرست)")
+    except Exception as exc:  # noqa: BLE001
+        _probe_log(acct_id, f"خطا: {type(exc).__name__}: {str(exc)[:120]}")
+        with suppress(Exception):
+            await page.keyboard.press("Escape")
+    return False
+
+
+async def _ensure_image_count(page: Page, acct_id: str = "", aspect: Optional[str] = None) -> bool:
+    """شمارندهٔ x1..x4 فلو را روی IMAGE_COUNT می‌گذارد و (اختیاری) نسبت تصویر را هم در همان پاپ‌آپ.
+    اگر هر دو از قبل درست بودند هیچ کلیکی نمی‌زند. هرگز خطا نمی‌دهد؛ True = عدد درست است."""
     want = IMAGE_COUNT
     try:
         pill, cur = await _read_count_pill(page)
         if pill is None:
             log.info("[%s] [GEN-UI] دکمهٔ تعداد عکس (xN) پیدا نشد؛ رد شد.", acct_id)
+            if aspect:
+                log.warning("[%s] [GEN-UI] [ASPECT] UI چت‌ایجنت: نسبت %s قابل‌اعمال نیست (FLOW_USER_AGENT موبایل بگذار).", acct_id, aspect)
             if acct_id not in _BTN_DUMP_SENT:          # فقط یک‌بار به‌ازای هر اکانت تا اسپم نشود
                 _BTN_DUMP_SENT.add(acct_id)
                 await _send_buttons_dump(page, acct_id, "xN پیدا نشد")
-            return False
-        if cur == want:
+            return await _set_count_via_panel(page, acct_id, want)
+        if cur == want and not aspect:
             return True
-        log.info("[%s] [GEN-UI] تعداد عکس x%s → x%d", acct_id, cur, want)
+        if cur != want:
+            log.info("[%s] [GEN-UI] تعداد عکس x%s → x%d", acct_id, cur, want)
         try:
             await pill.click(timeout=4_000)
         except Exception:
             await pill.click(timeout=3_000, force=True)
-        await page.wait_for_timeout(600)
-        opt = page.get_by_text(re.compile(rf"^\s*x\s?{want}\s*$", re.IGNORECASE)).first
-        try:
-            await opt.click(timeout=4_000)
-        except Exception:
+        await page.wait_for_timeout(700)
+        if aspect:
+            await _pick_aspect_in_popover(page, acct_id, aspect)
+        if cur != want:
+            opt = page.get_by_text(re.compile(rf"^\s*(?:x\s?{want}|{want}\s?x)\s*$", re.IGNORECASE)).first
             try:
-                await opt.click(timeout=3_000, force=True)
+                await opt.click(timeout=4_000)
             except Exception:
-                await opt.evaluate("el => el.click()")
-        await page.wait_for_timeout(500)
+                try:
+                    await opt.click(timeout=3_000, force=True)
+                except Exception:
+                    await opt.evaluate("el => el.click()")
+            await page.wait_for_timeout(500)
         with suppress(Exception):
             await page.keyboard.press("Escape")      # بستن پاپ‌آپ تنظیمات
         await page.wait_for_timeout(500)
         _pill2, cur2 = await _read_count_pill(page)
         ok = cur2 == want
-        (log.info if ok else log.warning)("[%s] [GEN-UI] تعداد عکس بعد از تنظیم: x%s", acct_id, cur2)
+        if cur != want or not ok:
+            (log.info if ok else log.warning)("[%s] [GEN-UI] تعداد عکس بعد از تنظیم: x%s", acct_id, cur2)
         return ok
     except Exception as exc:
-        log.warning("[%s] [GEN-UI] تنظیم تعداد عکس ناموفق: %s", acct_id, str(exc)[:160])
+        log.warning("[%s] [GEN-UI] تنظیم تعداد/نسبت ناموفق: %s", acct_id, str(exc)[:160])
         with suppress(Exception):
             await page.keyboard.press("Escape")
         return False
@@ -3024,8 +3277,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     warnings: list[str] = []
     if req.seed is not None:
         warnings.append("seed is ignored in ui mode (FLOW_GEN_MODE=rpc honors it)")
-    if req.aspect_ratio != 1:
-        warnings.append("aspect_ratio is ignored in ui mode (FLOW_GEN_MODE=rpc honors it)")
+    ratio = await _resolve_aspect(req, acct.id)
     if warnings:
         log.warning("[%s] [GEN-UI] %s", acct.id, "; ".join(warnings))
     log.info("[%s] [GEN-UI] prompt=%.60s", acct.id, prompt)
@@ -3073,7 +3325,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         except RuntimeError as exc:
             raise _AccountDown(f"not inside a project (url={page.url}); rotate failed: {exc}") from exc
 
-    await _ensure_image_count(page, acct.id)   # فقط ۱ عکس (سهمیه‌ی Flow دو برابر مصرف نشود)
+    await _ensure_image_count(page, acct.id, ratio)   # فقط ۱ عکس (سهمیه‌ی Flow دو برابر مصرف نشود) + نسبت انتخاب‌شده
 
     loop = asyncio.get_running_loop()
     fut: "asyncio.Future[PlaywrightResponse]" = loop.create_future()
@@ -3158,6 +3410,8 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         log.info("[%s] [GEN-UI] %d عکس از iFxMud: %s", acct.id, len(urls), urls[0][:80])
         await _save_live_cookies(acct)
         out = {"status": "success", "image_url": urls[0], "image_urls": urls, "source": "agent"}
+        if ratio:
+            out["aspect"] = ratio
         if warnings:
             out["warnings"] = warnings
         return out
@@ -3199,6 +3453,8 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     log.info("[%s] [GEN-UI] image: %s", acct.id, img_url[:80])
     await _save_live_cookies(acct)
     out = {"status": "success", "image_url": img_url}
+    if ratio:
+        out["aspect"] = ratio
     if warnings:
         out["warnings"] = warnings
     return out
@@ -3221,14 +3477,14 @@ async ([siteKey, action]) => {
 
 # بدنه‌ی عکس‌ها بزرگ است؛ به‌جای جاسازی در سورس JS به‌صورت آرگومان می‌رود.
 _BATCH_FETCH_JS = """
-async ({url, body}) => {
+async ({url, body, headers}) => {
     const resp = await fetch(url, {
         method: "POST",
-        headers: {
+        headers: Object.assign({
             "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
             "X-Same-Domain": "1",
             "X-Goog-AuthUser": "0",
-        },
+        }, headers || {}),
         credentials: "include",
         body: body,
     });
@@ -3260,13 +3516,16 @@ async def _get_recaptcha_token(page: Page, action: str) -> str:
     return token
 
 
-def _batch_request(rpc_id: str, inner: Any, pid: str, boot: dict[str, str]) -> dict[str, str]:
+def _batch_request(
+    rpc_id: str, inner: Any, pid: str, boot: dict[str, str],
+    source_path: Optional[str] = None, headers: Optional[dict[str, str]] = None,
+) -> dict[str, Any]:
     """url + body یک batchexecute (همان قالب _build_rpc_payload_js) برای page.evaluate."""
     inner_json = json.dumps(inner, separators=(",", ":"), ensure_ascii=False)
     freq = json.dumps([[[rpc_id, inner_json, None, "generic"]]], separators=(",", ":"), ensure_ascii=False)
     params = {
         "rpcids": rpc_id,
-        "source-path": f"/project/{pid}",
+        "source-path": source_path or f"/project/{pid}",
         "bl": boot["bl"],
         "hl": "en",
         "_reqid": str(random.randint(1000000, 9999999)),
@@ -3277,11 +3536,13 @@ def _batch_request(rpc_id: str, inner: Any, pid: str, boot: dict[str, str]) -> d
     return {
         "url": f"{FLOW_ORIGIN}{BATCH_PATH}?{urllib.parse.urlencode(params)}",
         "body": urllib.parse.urlencode({"f.req": freq, "at": boot["at"]}) + "&",
+        "headers": headers or {},
     }
 
 
 async def _batch_fetch(
-    acct: Account, page: Page, rpc_id: str, inner: Any, pid: str, timeout_ms: int, what: str
+    acct: Account, page: Page, rpc_id: str, inner: Any, pid: str, timeout_ms: int, what: str,
+    source_path: Optional[str] = None, headers: Optional[dict[str, str]] = None,
 ) -> str:
     """
     batchexecute داخل مرورگر. 401/403 → _AuthError، 429 → _QuotaError.
@@ -3295,7 +3556,7 @@ async def _batch_fetch(
                 boot = await _refresh_boot_tokens(acct)
             except RuntimeError as exc:
                 raise _AuthError(str(exc)) from exc
-        arg = _batch_request(rpc_id, inner, pid, boot)
+        arg = _batch_request(rpc_id, inner, pid, boot, source_path, headers)
         try:
             raw = await asyncio.wait_for(
                 page.evaluate(_BATCH_FETCH_JS, arg), timeout=timeout_ms / 1000
@@ -3357,6 +3618,12 @@ def _short(text: str, n: int = 200) -> str:
 async def _upload_reference(
     acct: Account, page: Page, pid: str, b64: str, mime: str, filename: str
 ) -> str:
+    return (await _upload_reference_ex(acct, page, pid, b64, mime, filename))[0]
+
+
+async def _upload_reference_ex(
+    acct: Account, page: Page, pid: str, b64: str, mime: str, filename: str
+) -> tuple[str, str]:
     """
     آپلود یک عکس به پروژه (rpc maseQ) → media id.
     inner (از curl کپچر):
@@ -3382,8 +3649,15 @@ async def _upload_reference(
         if QUOTA_RE.search(raw):
             raise _QuotaError(f"upload: پاسخ سهمیه: {_short(raw, 150)}")
         raise HTTPException(status_code=502, detail=f"آپلود عکس ناموفق. پاسخ خام: {_short(raw)}")
-    log.info("[%s] [EDIT] عکس آپلود شد → media_id=%s (%d bytes b64)", acct.id, media_id, len(b64))
-    return media_id
+    wf_id: Any = None
+    try:
+        wf_id = parsed[0][2]  # type: ignore[index]   # [mediaId, projectId, workflowId, ...]
+    except (TypeError, IndexError, KeyError):
+        pass
+    if not (isinstance(wf_id, str) and _UUID_RE.match(wf_id)):
+        wf_id = str(uuid.uuid4())
+    log.info("[%s] [EDIT] عکس آپلود شد → media_id=%s workflow=%s (%d bytes b64)", acct.id, media_id, wf_id, len(b64))
+    return media_id, wf_id
 
 
 def _fill_template(node: Any, vals: dict[str, Any]) -> Any:
@@ -3450,8 +3724,117 @@ def _build_edit_inner(
     ]
 
 
+# ── ادیت به‌روش خودِ ادیتور Flow (کپچر FLOW-REC: صفحهٔ /project/<pid>/edit/<workflow>) ─────────────
+#   ۱) maseQ: آپلود عکس → media_id + workflow_id
+#   ۲) Z9cAtf: ثبت ادیت. عکس پایه = baseImageMediaId (آیتم [media,null,null,null,2])، پاسخ فقط id تولید را می‌دهد
+#   ۳) iFxMud: پول هر ~۳ثانیه با [[genId],null,null,[1]] تا آدرس عکس (lh3.../asb/...) بیاید (وضعیت [2]→[3])
+# FLOW_EDIT_MODE=legacy → مسیر قدیمیِ ogiZ0b (نیاز به edit_template.json).
+EDIT_MODE = os.environ.get("FLOW_EDIT_MODE", "editor").strip().lower()
+EDIT_RPC_ID = "Z9cAtf"
+POLL_RPC_ID = "iFxMud"
+EDIT_MODEL = os.environ.get("FLOW_EDIT_MODEL", "BELUGA_THINKING_MED")
+EDIT_POLL_TIMEOUT_S = float(os.environ.get("FLOW_EDIT_POLL_TIMEOUT_S", "150"))
+EDIT_POLL_INTERVAL_S = float(os.environ.get("FLOW_EDIT_POLL_INTERVAL_S", "3"))
+_EDIT_HEADERS = {"x-goog-ext-353267353-jspb": "[null,null,null,376094]"}   # در کپچرِ Z9cAtf/as29s هست
+
+
+def _build_editor_inner(
+    pid: str, wf_id: str, prompt: str, seed: int, aspect_val: int, token: str, base_id: str, extra_ids: list[str],
+) -> Any:
+    ctx = [None, 22, None, None, wf_id, pid, None, None, None, None, [token, 1]]
+    bases = [[base_id, None, None, None, 2]] + [[x, None, None, None, 1] for x in extra_ids]   # extras: UNVERIFIED (flag 1)
+    item = [
+        None, None, bases, seed, aspect_val, EDIT_MODEL, None, ctx,
+        [[[prompt]]], None, None, None, None,
+        str(uuid.uuid4()).upper(), 3, None, None, 1,
+    ]
+    return [[item], None, ctx, [str(uuid.uuid4()).upper()]]
+
+
+async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
+    page = acct.page
+    if page is None or page.is_closed() or acct.project_id is None:
+        raise _AccountDown("صفحه یا پروژه‌ی اکانت آماده نیست.")
+    pid = acct.project_id
+    await _simulate_human_activity(page)
+
+    _a = (req.aspect or "").strip().lower()
+    aspect_val = req.aspect_ratio
+    if _a in ASPECT_MAP:
+        aspect_val = ASPECT_MAP[_a]
+    elif _a == "auto" or (not _a and AUTO_ASPECT_ON and "aspect_ratio" not in _fields_set(req)):
+        aspect_val = _nearest_known_aspect_val(req.image_b64) or req.aspect_ratio
+        log.info("[%s] [EDIT] aspect خودکار از ابعاد عکس ورودی → %d", acct.id, aspect_val)
+    uploads: list[tuple[str, str, str]] = [(req.image_b64, req.mime, req.filename)]
+    for extra in req.extra_images_b64[:EDIT_MAX_REFS]:
+        uploads.append((extra, "image/jpeg", f"IMG_{random.randint(1000, 9999)}.jpeg"))
+    ref_ids: list[str] = []
+    wf_id = ""
+    for i, (b64, mime, fname) in enumerate(uploads):
+        mid, wf = await _upload_reference_ex(acct, page, pid, b64, mime, fname)
+        ref_ids.append(mid)
+        if i == 0:
+            wf_id = wf
+    src_path = f"/project/{pid}/edit/{wf_id}"
+
+    token = await _get_recaptcha_token(page, RECAPTCHA_ACTION)
+    seed = req.seed if req.seed is not None else random.randint(100_000_000, 999_999_999)
+    prompt = req.prompt.strip()
+    log.info("[%s] [EDIT] ادیتور — seed=%d aspect=%d refs=%d model=%s prompt=%.60s",
+             acct.id, seed, aspect_val, len(ref_ids), EDIT_MODEL, prompt)
+
+    inner = _build_editor_inner(pid, wf_id, prompt, seed, aspect_val, token, ref_ids[0], ref_ids[1:])
+    raw = await _batch_fetch(acct, page, EDIT_RPC_ID, inner, pid, GENERATE_TIMEOUT_MS, "edit",
+                             source_path=src_path, headers=_EDIT_HEADERS)
+    log.info("[%s] [EDIT] %s پاسخ دریافت شد (len=%d)", acct.id, EDIT_RPC_ID, len(raw))
+
+    gen_id: Any = None
+    parsed = _parse_batch_rpc(raw, EDIT_RPC_ID)
+    with suppress(TypeError, IndexError, KeyError):
+        gen_id = parsed[0][0][0]  # type: ignore[index]
+    if not (isinstance(gen_id, str) and _UUID_RE.match(gen_id)):
+        log.warning("[%s] [EDIT] پاسخ خام Z9cAtf (len=%d): %s", acct.id, len(raw), _short(raw, 300))
+        if QUOTA_RE.search(raw):
+            raise _QuotaError(f"edit: پاسخ سهمیه: {_short(raw, 150)}")
+        if SAFETY_RE.search(raw):
+            raise HTTPException(status_code=422, detail=f"ادیت مسدود شد (safety): {_short(raw, 160)}")
+        raise HTTPException(status_code=502, detail=f"ثبت ادیت ناموفق. پاسخ خام: {_short(raw, 200)}")
+    log.info("[%s] [EDIT] ادیت ثبت شد → gen_id=%s؛ شروع پول %s", acct.id, gen_id, POLL_RPC_ID)
+
+    deadline = time.monotonic() + EDIT_POLL_TIMEOUT_S
+    urls: list[str] = []
+    polls = 0
+    while time.monotonic() < deadline:
+        await asyncio.sleep(EDIT_POLL_INTERVAL_S)
+        polls += 1
+        praw = await _batch_fetch(acct, page, POLL_RPC_ID, [[gen_id], None, None, [1]], pid, 30_000,
+                                  "edit-poll", source_path=src_path)
+        urls = _extract_image_urls(praw, tuple(ref_ids))
+        if urls:
+            break
+        if QUOTA_RE.search(praw):
+            raise _QuotaError(f"edit-poll: پاسخ سهمیه: {_short(praw, 150)}")
+        if SAFETY_RE.search(praw):
+            raise HTTPException(status_code=422, detail=f"ادیت مسدود شد (safety): {_short(praw, 160)}")
+        if polls % 5 == 0:
+            log.info("[%s] [EDIT] هنوز در حال ساخت… (poll %d، %.0fs)", acct.id, polls,
+                     EDIT_POLL_TIMEOUT_S - (deadline - time.monotonic()))
+    if not urls:
+        log.warning("[%s] [EDIT] پول بعد از %d بار نتیجه نداد. آخرین پاسخ: %s", acct.id, polls, _short(praw, 300))
+        raise HTTPException(status_code=504, detail=f"ادیت در {EDIT_POLL_TIMEOUT_S:.0f}s آماده نشد (gen_id={gen_id}).")
+
+    log.info("[%s] [EDIT] ✅ %d تصویر پس از %d پول: %s", acct.id, len(urls), polls, urls[0][:80])
+    await _save_live_cookies(acct)
+    return {
+        "status": "ok", "mode": "edit", "image_url": urls[0], "image_urls": urls, "seed": seed,
+        "aspect_ratio": aspect_val, "prompt": prompt, "reference_ids": ref_ids, "generation_id": gen_id,
+    }
+
+
 async def _run_edit_pipeline(acct: Account, req: EditRequest) -> dict[str, Any]:
     """یک دور کامل ویرایش روی پروژه‌ی فعال اکانت. داخل acct.lock صدا زده شود."""
+    if EDIT_MODE != "legacy":
+        return await _run_edit_editor(acct, req)
     page = acct.page
     if page is None or page.is_closed() or acct.project_id is None:
         raise _AccountDown("صفحه یا پروژه‌ی اکانت آماده نیست.")
@@ -3494,6 +3877,15 @@ async def _run_edit_pipeline(acct: Account, req: EditRequest) -> dict[str, Any]:
             await _refresh_boot_tokens(acct)
         if QUOTA_RE.search(raw_text):
             raise _QuotaError(f"پاسخ سهمیه: {_short(raw_text, 150)}")
+        log.warning("[%s] [EDIT] پاسخ خام (len=%d): %s", acct.id, len(raw_text), _short(raw_text, 300))
+        if _load_edit_template() is None:
+            # چیدمان حدسی رد شده؛ مشکل پروژه نیست → چرخش پروژه بی‌فایده است و ~۶۰ثانیه وقت می‌سوزاند
+            raise HTTPException(
+                status_code=501,
+                detail=(f"{EDIT_TEMPLATE_FILE} وجود ندارد و چیدمان حدسی ادیت توسط Flow رد شد. "
+                        f"باید نمونهٔ واقعیِ درخواست ogiZ0b همراه عکس مرجع (cURL) به‌صورت template گذاشته شود. "
+                        f"پاسخ خام: {_short(raw_text, 160)}"),
+            )
         if len(raw_text) < BUGGED_RESPONSE_MAX_LEN:
             raise _BuggedProject(f"len={len(raw_text)}")
         raise HTTPException(
@@ -5118,6 +5510,7 @@ async def debug_info(account_id: Optional[str] = None) -> Any:
     ))
     return {
         "account_id": acct.id,
+        "count_probe": _COUNT_PROBE.get(acct.id),           # ← کاوش دکمهٔ تعداد عکس (بالای JSON تا بریده نشود)
         "prompt_field": _PROMPT_FIELD_SEEN.get(acct.id),   # ← کادری که پرامپت در آن تایپ شد
         "recent_logs": _recent_logs(25),                    # ← لاگ‌های تازه [GEN-UI]/WARNING
         "url": page.url,
