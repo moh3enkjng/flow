@@ -184,29 +184,68 @@ logging.basicConfig(
 log = logging.getLogger("flow_service")
 
 
+_LIVE_TAGS = ("[GEN-UI]", "[GEN]", "[EDIT]", "[IMG-PROXY]", "[HTTP]")
+# FLOW_LIVE_LOGS=1 (پیش‌فرض): خط‌های لاگِ ساخت/ادیت همان لحظه (دسته‌ای هر ~۲ ثانیه) به پیوی ادمین در تلگرام
+# فرستاده می‌شود (نیاز: BOT_TOKEN/FLOW_NOTIFY_BOT_TOKEN و ADMIN_ID/FLOW_NOTIFY_CHAT_ID). 0 = خاموش.
+LIVE_LOGS_ON = os.environ.get("FLOW_LIVE_LOGS", "1").strip() != "0"
+
+
 class _RingHandler(logging.Handler):
-    """آخرین خط‌های [GEN-UI] و هشدارها را در حافظه نگه می‌دارد تا /debug/info (→ پیوی ربات) بیاوردشان."""
+    """آخرین خط‌های [GEN-UI]/[EDIT]/[IMG-PROXY]/... و هشدارها را در حافظه نگه می‌دارد
+    (/debug/info و /debug/logs) و اختیاری زنده به تلگرام می‌فرستد."""
 
     def __init__(self) -> None:
         super().__init__(level=logging.INFO)
         from collections import deque
-        self.buf: "deque[str]" = deque(maxlen=300)
+        import queue
+        self.buf: "deque[tuple[int, str]]" = deque(maxlen=300)
+        self.seq = 0
+        self._q: "queue.Queue[str]" = queue.Queue(maxsize=500)
+        self._thread: Optional[threading.Thread] = None
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = record.getMessage()
-            if record.levelno >= logging.WARNING or "[GEN-UI]" in msg:
-                self.buf.append(f"{time.strftime('%H:%M:%S')} {record.levelname[:4]} {msg}"[:400])
+            if record.levelno >= logging.WARNING or any(t in msg for t in _LIVE_TAGS):
+                line = f"{time.strftime('%H:%M:%S')} {record.levelname[:4]} {msg}"[:400]
+                self.seq += 1
+                self.buf.append((self.seq, line))
+                if LIVE_LOGS_ON and "[HTTP]" not in msg and "[COOKIE-ALERT]" not in msg and any(t in msg for t in _LIVE_TAGS):
+                    self._push(line)
         except Exception:  # noqa: BLE001
             pass
+
+    def _push(self, line: str) -> None:
+        import queue
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._pump, name="live-log-pump", daemon=True)
+            self._thread.start()
+        with suppress(queue.Full):
+            self._q.put_nowait(line)
+
+    def _pump(self) -> None:
+        import queue
+        while True:
+            lines = [self._q.get()]
+            time.sleep(2.0)                       # دسته‌ای: چند خط پشت‌سرهم در یک پیام
+            while True:
+                try:
+                    lines.append(self._q.get_nowait())
+                except queue.Empty:
+                    break
+            with suppress(Exception):
+                _notify_telegram_sync("📡 لاگ زنده\n" + "\n".join(lines)[-3500:])
 
 
 _LOG_RING = _RingHandler()
 logging.getLogger().addHandler(_LOG_RING)
+# اگر لاگر ریشه روی WARNING باشد خط‌های INFO اصلاً به هندلر نمی‌رسند (دلیل خالی‌بودن لاگ زنده)
+if logging.getLogger().getEffectiveLevel() > logging.INFO:
+    logging.getLogger().setLevel(logging.INFO)
 
 
 def _recent_logs(n: int = 25) -> list[str]:
-    return list(_LOG_RING.buf)[-n:]
+    return [ln for _, ln in list(_LOG_RING.buf)[-n:]]
 
 
 _PROMPT_FIELD_SEEN: dict[str, str] = {}   # acct_id → HTML کادری که آخرین بار پرامپت در آن تایپ شد
@@ -2361,6 +2400,9 @@ async def _wait_prompt_field(page: Page):
 _COUNT_IN_TEXT_RE = re.compile(r"\bx\s?([1-4])\b", re.IGNORECASE)
 
 
+_BTN_DUMP_SENT: set[str] = set()
+
+
 async def _read_count_pill(page: Page) -> tuple[Optional[Any], Optional[int]]:
     """دکمهٔ پایین کادر پرامپت (مدل + نسبت + xN) و عدد فعلی‌اش."""
     loc = page.locator("button, [role=button]").filter(has_text=_COUNT_IN_TEXT_RE)
@@ -2384,6 +2426,9 @@ async def _ensure_image_count(page: Page, acct_id: str = "") -> bool:
         pill, cur = await _read_count_pill(page)
         if pill is None:
             log.info("[%s] [GEN-UI] دکمهٔ تعداد عکس (xN) پیدا نشد؛ رد شد.", acct_id)
+            if acct_id not in _BTN_DUMP_SENT:          # فقط یک‌بار به‌ازای هر اکانت تا اسپم نشود
+                _BTN_DUMP_SENT.add(acct_id)
+                await _send_buttons_dump(page, acct_id, "xN پیدا نشد")
             return False
         if cur == want:
             return True
@@ -4559,21 +4604,36 @@ async def _fetch_image_bytes(acct: Account, url: str) -> tuple[bytes, str]:
     host = urllib.parse.urlsplit(url).netloc.lower()
     if not any(host == h or host.endswith("." + h) for h in _IMG_FETCH_HOSTS):
         raise RuntimeError(f"هاست غیرمجاز: {host}")
-    sized = host.endswith("googleusercontent.com") and "=" not in url.rsplit("/", 1)[-1]
+    last = url.rsplit("/", 1)[-1]
+    is_asb = "/asb/" in url and "=" not in last
+    sized = (host.endswith("googleusercontent.com") or host == "flow.google.com") and "=" not in last
     if sized:
-        for suf in IMG_SIZE_SUFFIXES:
-            try:
-                data, ctype = await _fetch_image_once(ctx, url + suf)
-            except Exception as exc:  # noqa: BLE001
-                log.info("[%s] [IMG-PROXY] پسوند %s جواب نداد: %s", acct.id, suf, str(exc)[:80])
-                continue
-            dims = ""
-            with suppress(Exception):
-                from io import BytesIO
-                from PIL import Image as _PILImage
-                dims = "x".join(map(str, _PILImage.open(BytesIO(data)).size))
-            log.info("[%s] [IMG-PROXY] کیفیت کامل با %s: %d بایت %s", acct.id, suf, len(data), dims)
-            return data, ctype
+        # آدرس خامِ flow.google.com/asb/<token> هم فقط بندانگشتی است (لاگ: «2 عکس از iFxMud: https://flow.google.com/asb/...»)
+        # و قبلاً چون هاستش googleusercontent نبود پسوند اندازه هرگز امتحان نمی‌شد → عکس کم‌کیفیت.
+        bases = [url]
+        if is_asb and host == "flow.google.com":
+            token = url.split("/asb/", 1)[1]
+            bases.append(f"https://lh3.googleusercontent.com/asb/{token}")
+        best: tuple[bytes, str] | None = None
+        for base in bases:
+            for suf in IMG_SIZE_SUFFIXES:
+                try:
+                    data, ctype = await _fetch_image_once(ctx, base + suf)
+                except Exception as exc:  # noqa: BLE001
+                    log.info("[%s] [IMG-PROXY] %s%s جواب نداد: %s", acct.id, base[:48], suf, str(exc)[:80])
+                    continue
+                dims = ""
+                with suppress(Exception):
+                    from io import BytesIO
+                    from PIL import Image as _PILImage
+                    dims = "x".join(map(str, _PILImage.open(BytesIO(data)).size))
+                log.info("[%s] [IMG-PROXY] کیفیت کامل با %s: %d بایت %s", acct.id, suf, len(data), dims)
+                if best is None or len(data) > len(best[0]):
+                    best = (data, ctype)
+                if len(data) > 150_000:      # بندانگشتی ~۶۴KB است؛ بزرگ‌تر = نسخهٔ اصلی
+                    return data, ctype
+        if best is not None:
+            return best
         log.warning("[%s] [IMG-PROXY] هیچ پسوند اندازه‌ای کار نکرد؛ آدرس خام (احتمالاً کم‌کیفیت)", acct.id)
     return await _fetch_image_once(ctx, url)
 
@@ -4813,8 +4873,10 @@ async def _clean_b64(value: str, field_name: str) -> str:
             detail=f"{field_name}: ~{approx} bytes > سقف {EDIT_MAX_IMAGE_BYTES}.",
         )
     try:
-        size = len(await asyncio.to_thread(base64.b64decode, s, True))
-    except (binascii.Error, ValueError) as exc:
+        # ⚠️ آرگومان دوم b64decode «altchars» است نه validate؛ قبلاً True به‌جای validate می‌رفت
+        # و TypeError می‌داد («argument should be a bytes-like object or ASCII string, not 'bool'»).
+        size = len(await asyncio.to_thread(lambda: base64.b64decode(s, validate=True)))
+    except (binascii.Error, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=f"{field_name}: base64 معتبر نیست.") from exc
     if size == 0:
         raise HTTPException(status_code=400, detail=f"{field_name}: خالی است.")
@@ -5071,6 +5133,77 @@ async def debug_info(account_id: Optional[str] = None) -> Any:
         "events": [e for e in _PAGE_EVENTS.get(acct.id, [])
                    if "gstatic.com/_/mss" not in e and "google-analytics" not in e][-6:],
     }
+
+
+@app.get("/debug/logs", summary="لاگ‌های اخیر ساخت/ادیت (X-Flow-Token). since=<seq> فقط خط‌های جدیدتر", dependencies=[Depends(_require_token)])
+async def debug_logs(since: int = 0, n: int = 60) -> dict[str, Any]:
+    items = [(i, ln) for i, ln in list(_LOG_RING.buf) if i > since][-max(1, min(n, 300)):]
+    return {"last_seq": _LOG_RING.seq, "lines": [ln for _, ln in items], "seqs": [i for i, _ in items]}
+
+
+_BUTTONS_DUMP_JS = """() => {
+  const vis = (e) => { const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  const info = (e) => ({
+    tag: e.tagName.toLowerCase(), role: e.getAttribute('role'),
+    text: (e.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60),
+    aria: e.getAttribute('aria-label'), title: e.getAttribute('title'),
+    haspopup: e.getAttribute('aria-haspopup'), expanded: e.getAttribute('aria-expanded'),
+    rect: (r => [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)])(e.getBoundingClientRect()),
+    html: e.outerHTML.slice(0, 300),
+  });
+  const box = document.querySelector('[role=textbox][contenteditable=true], .ProseMirror');
+  let root = box, near = [];
+  for (let i = 0; root && i < 6; i++) {          // بالا برو تا کانتینری که دکمه‌ها را دارد
+    near = [...root.querySelectorAll('button,[role=button],[role=combobox],[role=tab]')].filter(vis);
+    if (near.length >= 3) break;
+    root = root.parentElement;
+  }
+  const count = [...document.querySelectorAll('button,[role=button],[role=menuitem],[role=option],[role=tab],div,span')]
+    .filter(e => vis(e) && e.children.length <= 2 && /(^|\\s)x\\s?[1-4](\\s|$)/i.test((e.innerText || '').trim()) && (e.innerText || '').length < 40);
+  return {
+    near_prompt: near.map(info),
+    count_candidates: count.slice(0, 12).map(info),
+    open_menus: [...document.querySelectorAll('[role=menu],[role=listbox],[role=dialog]')].filter(vis)
+      .slice(0, 4).map(e => ({ role: e.getAttribute('role'), text: (e.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 300) })),
+  };
+}"""
+
+
+async def _send_buttons_dump(page: Page, acct_id: str, why: str) -> bool:
+    """دامپ دکمه‌ها را در چند پیام تلگرام به پیوی ادمین می‌فرستد (نیاز: توکن ربات + ADMIN_ID)."""
+    try:
+        data = await asyncio.wait_for(page.evaluate(_BUTTONS_DUMP_JS), timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[%s] [GEN-UI] دامپ دکمه‌ها ناموفق: %s", acct_id, str(exc)[:120])
+        return False
+    text = json.dumps(data, ensure_ascii=False, indent=1)
+    loop = asyncio.get_running_loop()
+    chunks = [text[i:i + 3500] for i in range(0, len(text), 3500)] or ["{}"]
+    ok = True
+    for n, ch in enumerate(chunks, 1):
+        head = f"🔘 دکمه‌های Flow [{acct_id}] ({why}) {n}/{len(chunks)}\n"
+        ok = await loop.run_in_executor(None, _notify_telegram_sync, head + ch) and ok
+    return ok
+
+
+@app.get("/debug/buttons", summary="دکمه‌های کنار کادر پرامپت + کاندیدهای xN (X-Flow-Token)", dependencies=[Depends(_require_token)])
+async def debug_buttons(account_id: Optional[str] = None, notify: bool = False) -> Any:
+    targets = _select_accounts(account_id)
+    if not targets:
+        raise HTTPException(status_code=503, detail="اکانتی نیست.")
+    acct = targets[0]
+    page = acct.page
+    if page is None or page.is_closed():
+        raise HTTPException(status_code=503, detail="صفحه بسته است.")
+    if notify:
+        sent = await _send_buttons_dump(page, acct.id, "دستی")
+        return {"account_id": acct.id, "sent_to_telegram": sent}
+    try:
+        data = await asyncio.wait_for(page.evaluate(_BUTTONS_DUMP_JS), timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {str(exc)[:200]}")
+    return {"account_id": acct.id, "url": page.url, **data}
 
 
 @app.get("/debug/screenshot", summary="اسکرین‌شات JPEG صفحهٔ اکانت (X-Flow-Token)", dependencies=[Depends(_require_token)])
