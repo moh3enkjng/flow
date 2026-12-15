@@ -26,8 +26,26 @@ sys.exit(0 if v=='${PLAYWRIGHT_VERSION}' else f'playwright {v} != image ${PLAYWR
 # Fail fast: playwright-stealth needs pkg_resources (setuptools) on Python 3.12
 RUN python -c "import pkg_resources, playwright_stealth"
 
+# Optional: virtual display + VNC so login_profile.py can run INSIDE the container
+# (only needed for the one-time login; build with --build-arg WITH_LOGIN_DESKTOP=1)
+ARG WITH_LOGIN_DESKTOP=0
+RUN if [ "$WITH_LOGIN_DESKTOP" = "1" ]; then \
+      apt-get update && \
+      apt-get install -y --no-install-recommends xvfb x11vnc fluxbox && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# Persistent Chromium profiles (one folder per account) + live cookies + project ids.
+# MOUNT A PERSISTENT VOLUME AT /data, otherwise the login is lost on every redeploy.
+# (No VOLUME instruction on purpose: Railway/Render reject it; mount the volume in the platform.)
+ENV FLOW_PROFILE_MODE=persistent \
+    FLOW_PROFILES_DIR=/data/profiles \
+    LIVE_COOKIES_DIR=/data/live
+RUN mkdir -p /data/profiles /data/live
+
 # Project code
 COPY . .
+RUN chmod +x /app/login_in_container.sh
 
 EXPOSE 8000
 

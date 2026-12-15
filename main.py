@@ -18,6 +18,13 @@ FastAPI + Playwright (async) | Python 3.11+
   هر stem یک اکانت است. اگر فایل پایه از live جدیدتر باشد (کوکی تازه گذاشته‌ای) پایه برنده است.
   COOKIES_JSON (env) هم به‌عنوان اکانت اضافه «cookies.env» شمرده می‌شود.
 
+حالت پروفایل دائمی (v3.3) — FLOW_PROFILE_MODE=persistent:
+  - به‌جای تزریق کوکی، هر اکانت یک پروفایل دائمی Chromium دارد (FLOW_PROFILES_DIR/<stem>).
+  - یک‌بار «python login_profile.py <stem>» (headed، دستی یا با پرکردن خودکار ایمیل/پسورد از env)
+    → پروفایل لاگین‌شده روی دیسک می‌ماند و سرویس همان مرورگر را باز نگه می‌دارد.
+  - کوکی‌های فایل فقط برای پروفایلِ کاملاً تازه seed می‌شوند؛ بعد از آن کوکیِ داخل پروفایل برنده است.
+  - بقیه‌ی منطق (/generate UI، keepalive، RotateCookies، فایل live) بدون تغییر.
+
 ضدِ منقضی‌شدن کوکی (v3.1):
   - RotateCookies: هر چند تیکِ keepalive یک‌بار به accounts.google.com/RotateCookiesPage
     می‌رویم (origin=flow) تا خودِ سرویس «چرخانندهٔ» نشست باشد و کوکی تازه ذخیره شود —
@@ -172,6 +179,26 @@ def _default_live_dir() -> str:
 
 
 LIVE_DIR = os.environ.get("LIVE_COOKIES_DIR") or _default_live_dir()
+
+# --- Persistent profile mode (v3.3) ------------------------------------------
+# FLOW_PROFILE_MODE=persistent → به‌جای تزریق کوکی، برای هر اکانت یک پروفایل دائمی Chromium
+# (launch_persistent_context) روی دیسک نگه داشته می‌شود. یک‌بار با login_profile.py دستی
+# لاگین می‌کنی؛ از آن به بعد کوکی/نشست داخل خودِ همین مرورگر مالکیت می‌شود و مرورگر باز می‌ماند.
+# هر زیرپوشه‌ی PROFILES_DIR یک اکانت است. پیش‌فرض (cookies) رفتار قبلی را عوض نمی‌کند.
+# NEED: PROFILES_DIR هم باید روی volume دائمی باشد، وگرنه با redeploy لاگین از بین می‌رود.
+PROFILE_MODE = os.environ.get("FLOW_PROFILE_MODE", "cookies").strip().lower() in (
+    "persistent", "profile", "profiles"
+)
+PROFILES_DIR = os.environ.get("FLOW_PROFILES_DIR") or os.path.join(COOKIES_DIR, "profiles")
+# headless پیش‌فرض روشن است (سرور). با 0 مرورگر headed بالا می‌آید (روی سرور: xvfb-run یا VNC).
+PROFILE_HEADLESS = os.environ.get("FLOW_PROFILE_HEADLESS", "1").strip().lower() not in ("0", "false", "off", "no")
+# اختیاری: "chrome" برای استفاده از Google Chrome واقعی نصب‌شده روی سیستم (به‌جای Chromium بسته‌ی Playwright)
+BROWSER_CHANNEL = os.environ.get("FLOW_BROWSER_CHANNEL", "").strip() or None
+# چند پروفایل هم‌زمان بالا بیایند (هر کدام یک پردازش Chromium جدا = رم)
+PROFILE_LAUNCH_PARALLEL = max(1, int(os.environ.get("FLOW_PROFILE_LAUNCH_PARALLEL", "2")))
+_PROFILE_NAME_RE = re.compile(r"^[\w.\-]+$")
+PROFILE_SEEDED_MARK = ".flow_seeded"        # کوکی‌های فایل یک‌بار داخل این پروفایل ریخته شده
+PROFILE_LOGIN_MARK = ".flow_logged_in"      # login_profile.py لاگین موفق را ثبت کرده
 # COOKIES_FORCE_ENV=1 → همه‌ی فایل‌های *.live.json نادیده گرفته می‌شوند
 COOKIES_FORCE_ENV = os.environ.get("COOKIES_FORCE_ENV", "").strip() == "1"
 ENV_STEM = "cookies.env"
@@ -436,6 +463,19 @@ def _natural_key(text: str) -> list[Any]:
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", text)]
 
 
+def _discover_profile_names() -> list[str]:
+    try:
+        names = os.listdir(PROFILES_DIR)
+    except OSError:
+        return []
+    return [
+        n for n in names
+        if not n.startswith(".")
+        and _PROFILE_NAME_RE.match(n)
+        and os.path.isdir(os.path.join(PROFILES_DIR, n))
+    ]
+
+
 def discover_accounts() -> list[AccountSpec]:
     groups: dict[str, dict[str, str]] = {}
     try:
@@ -473,6 +513,12 @@ def discover_accounts() -> list[AccountSpec]:
     env_raw = os.environ.get("COOKIES_JSON", "").strip()
     if env_raw:
         groups.setdefault(ENV_STEM, {})
+
+    # حالت پروفایل دائمی: هر زیرپوشه‌ی PROFILES_DIR یک اکانت است. stem هایی که فقط کوکی دارند
+    # (بدون پروفایل) هم می‌مانند تا اولین‌بار پروفایلشان از روی همان کوکی‌ها seed شود (مهاجرت نرم).
+    if PROFILE_MODE:
+        for pname in _discover_profile_names():
+            groups.setdefault(pname, {})
 
     specs: list[AccountSpec] = []
     for stem in sorted(groups, key=_natural_key):
@@ -604,6 +650,11 @@ class Account:
         return os.path.join(LIVE_DIR, f"{self.spec.stem}.fp.json")
 
     @property
+    def profile_dir(self) -> str:
+        """پوشه‌ی پروفایل دائمی Chromium این اکانت (فقط در FLOW_PROFILE_MODE=persistent)."""
+        return os.path.join(PROFILES_DIR, self.spec.stem)
+
+    @property
     def project_path(self) -> str:
         return os.path.join(LIVE_DIR, f"{self.spec.stem}.project")
 
@@ -635,6 +686,7 @@ class Account:
 
 class AppState:
     browser: Browser | None = None
+    pw: Any = None                       # Playwright instance (حالت پروفایل دائمی: هر اکانت مرورگر خودش را دارد)
     accounts: list[Account]
     _rr: int
 
@@ -686,6 +738,9 @@ def _project_url(acct: Account, pid: str | None = None) -> str:
 # صفحهٔ پروژهٔ Flow مدام درخواست می‌زند و روی سرور کند (Render رایگان) هیچ‌وقت به networkidle
 # نمی‌رسد؛ goto(wait_until="networkidle") بعد از ۶۰ثانیه می‌ترکید و اکانت با «init» غیرفعال می‌شد.
 # اینجا فقط به domcontentloaded سخت‌گیریم و networkidle فقط «تا جایی که شد» (بدون خطا) صبر می‌شود.
+# FLOW_SW_RASTER=1 → فلگ --disable-software-rasterizer حذف می‌شود (SwiftShader فعال می‌ماند).
+# با هر دو فلگ --disable-gpu و --disable-software-rasterizer بعضی صفحات سنگین فقط «سیاه» رسم می‌شوند.
+SW_RASTER_ON = os.environ.get("FLOW_SW_RASTER", "").strip() == "1"
 NAV_TIMEOUT_MS = int(os.environ.get("FLOW_NAV_TIMEOUT_MS", "90000"))
 NAV_IDLE_MS = int(os.environ.get("FLOW_NAV_IDLE_MS", "20000"))
 
@@ -1075,7 +1130,11 @@ async def _open_session(acct: Account) -> None:
     if acct.project_id:
         await page.wait_for_timeout(PROJECT_SETTLE_MS)
     if not _session_ok(page.url):
-        raise _AuthError(f"نشست منقضی شده. URL: {page.url}")
+        hint = (
+            f" — سرویس را متوقف کن و «python login_profile.py {acct.spec.stem}» را دوباره اجرا کن."
+            if PROFILE_MODE else ""
+        )
+        raise _AuthError(f"نشست منقضی شده. URL: {page.url}{hint}")
 
     if acct.project_id and acct.project_id not in page.url:
         log.warning("[%s] پروژه‌ی %s وجود ندارد (ریدایرکت به %s)", acct.id, acct.project_id, page.url)
@@ -1136,12 +1195,13 @@ def _load_fingerprint(acct: Account) -> dict[str, Any]:
     return fp
 
 
-async def _new_context(browser: Browser, fp: dict[str, Any]) -> BrowserContext:
+def _context_kwargs(fp: dict[str, Any]) -> dict[str, Any]:
+    """آرگومان‌های مشترک context (هم new_context هم launch_persistent_context) از روی فینگرپرینت."""
     ua = str(fp.get("ua") or _DEFAULT_UA)
     mobile = bool(fp.get("mobile"))
     locale = str(fp.get("locale") or "en-US")
     languages = [locale, "en"] if locale != "en" else ["en-US", "en"]
-    context = await browser.new_context(
+    return dict(
         user_agent=ua,
         viewport=fp.get("viewport") or {"width": 1366, "height": 768},
         locale=locale,
@@ -1155,12 +1215,126 @@ async def _new_context(browser: Browser, fp: dict[str, Any]) -> BrowserContext:
             "Accept-Encoding": "gzip, deflate, br",
         },
     )
-    if mobile:
+
+
+def _warn_mobile_ua(fp: dict[str, Any]) -> None:
+    if fp.get("mobile"):
         log.warning(
             "[FP] UA موبایل با موتور Chromium اجرا می‌شود — اگر کوکی‌ها از Safari/iPhone آمده‌اند، "
             "برای ماندگاری بیشتر کوکی را از Chrome صادر کن (UA هم‌خوان با موتور)."
         )
+
+
+async def _new_context(browser: Browser, fp: dict[str, Any]) -> BrowserContext:
+    context = await browser.new_context(**_context_kwargs(fp))
+    _warn_mobile_ua(fp)
     return context
+
+
+def _chromium_args() -> list[str]:
+    return [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-infobars",
+        "--disable-extensions",
+        "--disable-plugins-discovery",
+        "--disable-default-apps",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        # جلوگیری از جهش رم ناشی از رندرینگ گرافیکی (OOM kill)
+        "--disable-gpu",
+        *([] if SW_RASTER_ON else ["--disable-software-rasterizer"]),
+        "--mute-audio",
+    ]
+
+
+_launch_sem: asyncio.Semaphore | None = None
+
+
+_SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
+
+
+def _clear_stale_singleton(profile_dir: str) -> None:
+    """
+    Chromium قفل پروفایل را با «hostname-pid» می‌نویسد. در Docker هر کانتینر hostname جدید دارد، پس
+    بعد از ری‌استارت/کرش، Chromium پروفایل را «در حال استفاده روی کامپیوتر دیگر» می‌بیند و بالا نمی‌آید.
+    فقط سرویسِ اصلی (تک‌نمونه روی این volume) این فایل‌ها را پاک می‌کند.
+    """
+    for name in _SINGLETON_FILES:
+        with suppress(OSError):
+            os.unlink(os.path.join(profile_dir, name))   # SingletonLock symlink است؛ unlink حتی dangling را می‌برد
+
+
+async def _open_persistent_context(
+    acct: Account, *, headless: bool | None = None, pw: Any = None, clear_stale_lock: bool = False
+) -> BrowserContext:
+    """
+    پروفایل دائمی این اکانت را با Chromium باز می‌کند (کوکی/localStorage/IndexedDB روی دیسک می‌مانند).
+    فینگرپرینت همان فایل {stem}.fp.json است تا UA بین login_profile.py و سرویس هرگز عوض نشود.
+    """
+    global _launch_sem
+    pw = pw or state.pw
+    if pw is None:
+        raise _AccountDown("Playwright آماده نیست.")
+    if _launch_sem is None:
+        _launch_sem = asyncio.Semaphore(PROFILE_LAUNCH_PARALLEL)
+
+    os.makedirs(acct.profile_dir, mode=0o700, exist_ok=True)
+    if clear_stale_lock:
+        _clear_stale_singleton(acct.profile_dir)
+    fp = acct.fingerprint or _load_fingerprint(acct)
+    kwargs: dict[str, Any] = dict(
+        headless=PROFILE_HEADLESS if headless is None else headless,
+        args=_chromium_args(),
+        # Playwright به‌صورت پیش‌فرض --enable-automation می‌دهد؛ برای پروفایل لاگین‌شده حذفش می‌کنیم.
+        ignore_default_args=["--enable-automation"],
+        **_context_kwargs(fp),
+    )
+    if BROWSER_CHANNEL:
+        kwargs["channel"] = BROWSER_CHANNEL
+    async with _launch_sem:
+        try:
+            ctx = await _launch_chromium(pw, user_data_dir=acct.profile_dir, **kwargs)
+        except PlaywrightError as exc:
+            msg = str(exc)
+            if "ProcessSingleton" in msg or "SingletonLock" in msg or "already in use" in msg or "existing browser session" in msg:
+                raise _AccountDown(
+                    f"پروفایل {acct.profile_dir} توسط پروسه‌ی دیگری باز است "
+                    "(login_profile.py یا نمونه‌ی دیگری از سرویس؟)."
+                ) from exc
+            raise
+    _warn_mobile_ua(fp)
+    return ctx
+
+
+async def _seed_profile_if_needed(acct: Account) -> None:
+    """
+    فقط برای پروفایلِ تازه (نه لاگین‌شده با login_profile.py و نه قبلاً seed شده): اگر فایل
+    کوکیِ قدیمی همین stem هست یک‌بار تزریقش می‌کند. بعد از آن کوکیِ داخل پروفایل برنده است
+    و فایل کوکی هرگز دوباره رویش نوشته نمی‌شود.
+    """
+    seeded = os.path.join(acct.profile_dir, PROFILE_SEEDED_MARK)
+    logged = os.path.join(acct.profile_dir, PROFILE_LOGIN_MARK)
+    if os.path.exists(seeded) or os.path.exists(logged):
+        return
+    try:
+        raw = _load_account_cookies(acct.spec, acct.id)
+    except RuntimeError:
+        log.warning(
+            "[%s] پروفایل خالی است و فایل کوکی هم نیست — اول «python login_profile.py %s» را اجرا کن.",
+            acct.id, acct.spec.stem,
+        )
+        return
+    ok, _fail = await inject_cookies(acct.context, raw, acct.id)  # type: ignore[arg-type]
+    if ok:
+        with suppress(OSError):
+            with open(seeded, "w", encoding="utf-8") as f:
+                f.write(str(int(time.time())))
+        log.info("[%s] [PROFILE] پروفایل تازه از %d کوکی فایل seed شد.", acct.id, ok)
 
 
 async def _teardown_account(acct: Account) -> None:
@@ -1180,19 +1354,7 @@ async def _teardown_account(acct: Account) -> None:
     acct.context = None
 
 
-async def _init_account(acct: Account, browser: Browser) -> None:
-    """context + کوکی + page + باز کردن نشست. داخل acct.lock یا قبل از شروع تسک‌ها."""
-    cookies_raw = _load_account_cookies(acct.spec, acct.id)
-    acct.fingerprint = _load_fingerprint(acct)
-    acct.context = await _new_context(browser, acct.fingerprint)
-    ok, _fail = await inject_cookies(acct.context, cookies_raw, acct.id)
-    if ok == 0:
-        raise _AuthError("هیچ کوکی‌ای با موفقیت تزریق نشد.")
-
-    acct.project_id = _resolve_initial_project(acct)
-    acct.page = await acct.context.new_page()
-    _attach_debug_listeners(acct)
-    _attach_cookie_watcher(acct)
+async def _apply_stealth(page: Page, fp: dict[str, Any], tag: str) -> None:
     # playwright-stealth==1.0.6 (API: stealth_async). init-script روی page ثبت می‌شود و با
     # هر goto/reload keepalive دوباره اجرا می‌شود؛ باید قبل از اولین ناوبری صدا زده شود.
     if stealth_async is not None:
@@ -1203,14 +1365,38 @@ async def _init_account(acct: Account, browser: Browser) -> None:
         if StealthConfig is not None:
             cfg = StealthConfig()
             cfg.navigator_user_agent = False
-        await stealth_async(acct.page, cfg)
+        await stealth_async(page, cfg)
     else:
-        log.warning("[%s] playwright_stealth در دسترس نیست؛ fallback کامل فعال شد", acct.id)
+        log.warning("[%s] playwright_stealth در دسترس نیست؛ fallback کامل فعال شد", tag)
         # fallback خودِ ما: platform/languages هم‌خوان با UA فینگرپرینت
-        await acct.page.add_init_script(
-            _stealth_js_for(str(acct.fingerprint.get("ua", _DEFAULT_UA)),
-                            [str(acct.fingerprint.get("locale", "en-US")), "en"])
+        await page.add_init_script(
+            _stealth_js_for(str(fp.get("ua", _DEFAULT_UA)), [str(fp.get("locale", "en-US")), "en"])
         )
+
+
+async def _init_account(acct: Account, browser: Browser | None) -> None:
+    """context + کوکی + page + باز کردن نشست. داخل acct.lock یا قبل از شروع تسک‌ها."""
+    acct.fingerprint = _load_fingerprint(acct)
+    if PROFILE_MODE:
+        # پروفایل دائمی: لاگین همان‌جا مانده؛ کوکیِ فایل فقط برای پروفایل کاملاً تازه seed می‌شود.
+        acct.context = await _open_persistent_context(acct, clear_stale_lock=True)
+        await _seed_profile_if_needed(acct)
+        acct.project_id = _resolve_initial_project(acct)
+        pages = acct.context.pages
+        acct.page = pages[0] if pages else await acct.context.new_page()
+    else:
+        if browser is None:
+            raise _AccountDown("browser موجود نیست.")
+        cookies_raw = _load_account_cookies(acct.spec, acct.id)
+        acct.context = await _new_context(browser, acct.fingerprint)
+        ok, _fail = await inject_cookies(acct.context, cookies_raw, acct.id)
+        if ok == 0:
+            raise _AuthError("هیچ کوکی‌ای با موفقیت تزریق نشد.")
+        acct.project_id = _resolve_initial_project(acct)
+        acct.page = await acct.context.new_page()
+    _attach_debug_listeners(acct)
+    _attach_cookie_watcher(acct)
+    await _apply_stealth(acct.page, acct.fingerprint, acct.id)
     log.info("[%s] باز کردن صفحه: %s", acct.id, _project_url(acct))
     await _open_session(acct)
     # بوت اول: کوکی‌های تازه‌شده (ممکن است گوگل هنگام ناوبری اول چرخانده باشد) ذخیره شود
@@ -1252,10 +1438,10 @@ async def _startup_account(acct: Account, browser: Browser) -> None:
 
 async def _keepalive_once(acct: Account) -> None:
     if acct.context is None or acct.page is None or acct.page.is_closed():
-        if state.browser is None:
+        if (state.pw if PROFILE_MODE else state.browser) is None:
             raise _AccountDown("browser موجود نیست.")
         await _teardown_account(acct)
-        await _init_account(acct, state.browser)   # ریکاوری کامل
+        await _init_account(acct, state.browser)   # ریکاوری کامل (در حالت پروفایل: relaunch همان پروفایل)
         return
     acct.keepalive_tick += 1
     # هر تیکِ سوم: چرخشِ فعالِ کوکی از طریق RotateCookiesPage (خودِ سرویس مالکِ نشست
@@ -2368,13 +2554,18 @@ async def _run_playwright_cli(*args: str) -> int:
     return proc.returncode or 0
 
 
-async def _launch_chromium(pw: Any, **kwargs: Any) -> Any:
-    """launch با خودترمیمی: نبودن باینری مرورگر یا کتابخانه‌های سیستمی را نصب و دوباره تلاش می‌کند."""
+async def _launch_chromium(pw: Any, user_data_dir: str | None = None, **kwargs: Any) -> Any:
+    """
+    launch با خودترمیمی: نبودن باینری مرورگر یا کتابخانه‌های سیستمی را نصب و دوباره تلاش می‌کند.
+    با user_data_dir به‌جای Browser، یک BrowserContext دائمی (launch_persistent_context) برمی‌گرداند.
+    """
     browser_installed = False
     deps_installed = False
     last_exc: Optional[Exception] = None
     for _ in range(3):
         try:
+            if user_data_dir is not None:
+                return await pw.chromium.launch_persistent_context(user_data_dir, **kwargs)
             return await pw.chromium.launch(**kwargs)
         except PlaywrightError as exc:
             last_exc = exc
@@ -2411,6 +2602,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     specs = discover_accounts()
     if not specs:
+        if PROFILE_MODE:
+            raise RuntimeError(
+                f"هیچ پروفایلی در {PROFILES_DIR} نیست. اول «python login_profile.py <نام>» را اجرا کن "
+                "(یا فایل cookies*.json بگذار تا پروفایل از روی آن seed شود)."
+            )
         raise RuntimeError(
             f"هیچ فایل کوکی (cookies*.json) در {COOKIES_DIR} و هیچ COOKIES_JSON پیدا نشد."
         )
@@ -2422,28 +2618,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         log.info("اکانت %s ← stem=%s", acct.id, acct.spec.stem)
 
     async with async_playwright() as pw:
-        state.browser = await _launch_chromium(
-            pw,
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-infobars",
-                "--disable-extensions",
-                "--disable-plugins-discovery",
-                "--disable-default-apps",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--password-store=basic",
-                "--use-mock-keychain",
-                # جلوگیری از جهش رم ناشی از رندرینگ گرافیکی (OOM kill)
-                "--disable-gpu",
-                "--disable-software-rasterizer",
-                "--mute-audio",
-            ],
-        )
+        state.pw = pw
+        if PROFILE_MODE:
+            # هر اکانت مرورگر/پروفایل دائمی خودش را دارد (در _init_account باز می‌شود).
+            state.browser = None
+            log.info(
+                "🗂️  حالت پروفایل دائمی: %d اکانت در %s (headless=%s%s)",
+                len(state.accounts), PROFILES_DIR, PROFILE_HEADLESS,
+                f", channel={BROWSER_CHANNEL}" if BROWSER_CHANNEL else "",
+            )
+        else:
+            state.browser = await _launch_chromium(
+                pw,
+                headless=True,
+                args=_chromium_args(),
+            )
 
         try:
             await asyncio.gather(
@@ -2482,6 +2671,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 with suppress(Exception):
                     await state.browser.close()
                 state.browser = None
+            state.pw = None
             log.info("مرورگر بسته شد.")
 
 
@@ -2492,7 +2682,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="Google Flow Image Generation Service",
     description="تولید تصویر از Google Flow — استخر چند اکانت، کاملاً داخل Playwright Chromium",
-    version="3.2.0",
+    version="3.3.0",
     lifespan=lifespan,
 )
 
@@ -2727,7 +2917,11 @@ async def root() -> dict[str, str]:
 
 @app.get("/health", summary="بررسی وضعیت سرویس (جزئیات اکانت‌ها فقط با توکن)")
 async def health(request: Request) -> dict[str, Any]:
-    browser_ok = state.browser is not None and state.browser.is_connected()
+    if PROFILE_MODE:
+        # هر اکانت مرورگر خودش را دارد؛ «متصل» یعنی حداقل یک صفحه‌ی باز
+        browser_ok = any(a.page is not None and not a.page.is_closed() for a in state.accounts)
+    else:
+        browser_ok = state.browser is not None and state.browser.is_connected()
 
     accounts: list[dict[str, Any]] = []
     for acct in state.accounts:
@@ -2762,6 +2956,7 @@ async def health(request: Request) -> dict[str, Any]:
     base = {
         "status": overall,
         "browser_connected": browser_ok,
+        "profile_mode": PROFILE_MODE,
         "accounts_total": len(accounts),
         "accounts_usable": usable,
     }
@@ -2826,6 +3021,53 @@ async def reload_page(account_id: Optional[str] = None) -> dict[str, Any]:
     if account_id is not None and results[0]["status"] == "error":
         raise HTTPException(status_code=500, detail=results[0]["detail"])
     return {"results": list(results)}
+
+
+@app.get("/debug/info", summary="وضعیت DOM/خطاهای JS صفحهٔ اکانت (X-Flow-Token)", dependencies=[Depends(_require_token)])
+async def debug_info(account_id: Optional[str] = None) -> Any:
+    targets = _select_accounts(account_id)
+    if not targets:
+        raise HTTPException(status_code=503, detail="اکانتی نیست.")
+    acct = targets[0]
+    page = acct.page
+    if page is None or page.is_closed():
+        raise HTTPException(status_code=503, detail="صفحه بسته است.")
+
+    async def _safe(coro: Any) -> Any:
+        try:
+            return await asyncio.wait_for(coro, timeout=10)
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+    dom = await _safe(page.evaluate(
+        """() => {
+            const bg = (el) => (el ? getComputedStyle(el).backgroundColor : null);
+            let webgl = false;
+            try { const c = document.createElement('canvas'); webgl = !!(c.getContext('webgl') || c.getContext('experimental-webgl')); } catch (e) { webgl = 'err'; }
+            return {
+                readyState: document.readyState,
+                bodyLen: document.body ? document.body.innerHTML.length : -1,
+                bodyBg: bg(document.body), htmlBg: bg(document.documentElement),
+                text: (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').slice(0, 400),
+                buttons: [...document.querySelectorAll('button,[role=button],a')].slice(0, 12)
+                    .map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().slice(0, 30)),
+                iframes: document.querySelectorAll('iframe').length,
+                scripts: document.scripts.length,
+                inner: [innerWidth, innerHeight], dpr: window.devicePixelRatio,
+                webgl: webgl,
+            };
+        }"""
+    ))
+    return {
+        "account_id": acct.id,
+        "url": page.url,
+        "title": await _safe(page.title()),
+        "enabled": acct.is_enabled(),
+        "disabled_reason": acct.disabled_reason or None,
+        "sw_raster": SW_RASTER_ON,
+        "dom": dom,
+        "events": _PAGE_EVENTS.get(acct.id, [])[-12:],
+    }
 
 
 @app.get("/debug/screenshot", summary="اسکرین‌شات JPEG صفحهٔ اکانت (X-Flow-Token)", dependencies=[Depends(_require_token)])
