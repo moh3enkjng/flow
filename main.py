@@ -1457,6 +1457,7 @@ def _extract_image_urls(text: str, exclude_ids: tuple[str, ...] = ()) -> list[st
     cleaned = _unescape_flow_json(text)
     patterns = [
         re.compile(r'https://flow-content\.google/image/[^\s"\'\\\)\]<>]+'),
+        re.compile(r'https://flow\.google\.com/asb/[A-Za-z0-9_-]+'),
         re.compile(r'https://[a-zA-Z0-9_\-\.]+\.googleusercontent\.com/[^\s"\'\\\)\]<>]+'),
     ]
     out: list[str] = []
@@ -1848,7 +1849,10 @@ _INFLIGHT_GENS: dict[str, float] = {}
 SUBMIT_RPC_ID = "Z9cAtf"
 POLL_RPC_ID = "iFxMud"
 GEN_SETTLE_S = float(os.environ.get("FLOW_GEN_SETTLE_S", "5"))   # بعد از اولین عکس، برای بقیه صبر کن
-_LH3_IMG_RE = re.compile(r"https://lh3\.googleusercontent\.com/asb/[A-Za-z0-9_-]+")
+# Flow تازه عکس‌ها را از خودِ دامنهٔ flow.google.com/asb/<token> هم سرو می‌کند (علاوه بر lh3).
+_LH3_IMG_RE = re.compile(
+    r"https://(?:lh3\.googleusercontent\.com|flow\.google\.com)/asb/[A-Za-z0-9_-]+"
+)
 
 # UI جدیدتر Flow یک «ایجنت چت» است: پرامپت به‌جای batchexecute/Z9cAtf از طریق استریم
 # webchannel (…/v1/flowCreationAgent/…) می‌رود، پس Z9cAtf هیچ‌وقت دیده نمی‌شود
@@ -1861,7 +1865,7 @@ DOM_SETTLE_S = float(os.environ.get("FLOW_DOM_SETTLE_S", "8"))     # بعد از
 DOM_MAX_IMAGES = int(os.environ.get("FLOW_DOM_MAX_IMAGES", "4"))
 _DOM_IMG_JS = """() => {
   const out = [];
-  const ok = (u) => u && /googleusercontent\\.com\\/asb\\/|flow-content\\.google\\/image\\//.test(u);
+  const ok = (u) => u && /googleusercontent\\.com\\/asb\\/|flow\\.google\\.com\\/asb\\/|flow-content\\.google\\/image\\//.test(u);
   document.querySelectorAll('img').forEach(i => { const u = i.currentSrc || i.src; if (ok(u)) out.push(u); });
   document.querySelectorAll('[style*="url("]').forEach(e => {
     const m = /url\\(["']?([^"')]+)/.exec(e.getAttribute('style') || '');
