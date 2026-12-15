@@ -1,0 +1,7 @@
+# secrets / runtime state must never be baked into the image
+profiles/
+live/
+__pycache__/
+*.pyc
+.git/
+.env
