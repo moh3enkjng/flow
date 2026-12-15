@@ -692,6 +692,11 @@ def _project_url(acct: Account, pid: str | None = None) -> str:
 # (اسکرین‌شات مشکی، هیچ textarea/contenteditable در DOM → «prompt field not found»).
 # برای خاموش‌کردن: FLOW_SW_RASTER=0
 SW_RASTER_ON = os.environ.get("FLOW_SW_RASTER", "1").strip() != "0"
+# ابزار عیب‌یابی (فقط با env): FLOW_STEALTH=0 → playwright-stealth و init-scriptهای ما خاموش
+#   (اگر یکی از evasionها اسکریپت Flow را بکشد، صفحه خالی/سیاه می‌ماند).
+# FLOW_NEW_HEADLESS=1 → Chromium کامل با headless جدید (channel="chromium")؛ به Chrome واقعی نزدیک‌تر.
+STEALTH_ON = os.environ.get("FLOW_STEALTH", "1").strip() != "0"
+NEW_HEADLESS = os.environ.get("FLOW_NEW_HEADLESS", "").strip() == "1"
 NAV_TIMEOUT_MS = int(os.environ.get("FLOW_NAV_TIMEOUT_MS", "90000"))
 NAV_IDLE_MS = int(os.environ.get("FLOW_NAV_IDLE_MS", "20000"))
 
@@ -1209,24 +1214,27 @@ async def _init_account(acct: Account, browser: Browser) -> None:
     acct.page = await acct.context.new_page()
     _attach_debug_listeners(acct)
     _attach_cookie_watcher(acct)
-    # playwright-stealth==1.0.6 (API: stealth_async). init-script روی page ثبت می‌شود و با
-    # هر goto/reload keepalive دوباره اجرا می‌شود؛ باید قبل از اولین ناوبری صدا زده شود.
-    if stealth_async is not None:
-        # navigator_user_agent=False: getter تزریق‌شده‌ی stealth 1.0.6 با `ReferenceError: opts is not defined`
-        # می‌ترکد و اسکریپت‌های صفحه‌ی Flow که navigator.userAgent می‌خوانند را می‌کشد (body خالی).
-        # UA از قبل در _new_context ست شده؛ نیازی به این evasion نیست.
-        cfg = None
-        if StealthConfig is not None:
-            cfg = StealthConfig()
-            cfg.navigator_user_agent = False
-        await stealth_async(acct.page, cfg)
+    if not STEALTH_ON:
+        log.warning("[%s] FLOW_STEALTH=0 → هیچ stealth/init-scriptی اعمال نمی‌شود (حالت عیب‌یابی).", acct.id)
     else:
-        log.warning("[%s] playwright_stealth در دسترس نیست؛ fallback کامل فعال شد", acct.id)
-        # fallback خودِ ما: platform/languages هم‌خوان با UA فینگرپرینت
-        await acct.page.add_init_script(
-            _stealth_js_for(str(acct.fingerprint.get("ua", _DEFAULT_UA)),
-                            [str(acct.fingerprint.get("locale", "en-US")), "en"])
-        )
+        # playwright-stealth==1.0.6 (API: stealth_async). init-script روی page ثبت می‌شود و با
+        # هر goto/reload keepalive دوباره اجرا می‌شود؛ باید قبل از اولین ناوبری صدا زده شود.
+        if stealth_async is not None:
+            # navigator_user_agent=False: getter تزریق‌شده‌ی stealth 1.0.6 با `ReferenceError: opts is not defined`
+            # می‌ترکد و اسکریپت‌های صفحه‌ی Flow که navigator.userAgent می‌خوانند را می‌کشد (body خالی).
+            # UA از قبل در _new_context ست شده؛ نیازی به این evasion نیست.
+            cfg = None
+            if StealthConfig is not None:
+                cfg = StealthConfig()
+                cfg.navigator_user_agent = False
+            await stealth_async(acct.page, cfg)
+        else:
+            log.warning("[%s] playwright_stealth در دسترس نیست؛ fallback کامل فعال شد", acct.id)
+            # fallback خودِ ما: platform/languages هم‌خوان با UA فینگرپرینت
+            await acct.page.add_init_script(
+                _stealth_js_for(str(acct.fingerprint.get("ua", _DEFAULT_UA)),
+                                [str(acct.fingerprint.get("locale", "en-US")), "en"])
+            )
     log.info("[%s] باز کردن صفحه: %s", acct.id, _project_url(acct))
     await _open_session(acct)
     # بوت اول: کوکی‌های تازه‌شده (ممکن است گوگل هنگام ناوبری اول چرخانده باشد) ذخیره شود
@@ -1742,7 +1750,7 @@ async def _wait_prompt_field(page: Page, field) -> None:
     raise PlaywrightTimeout("prompt field not visible after reload")
 
 
-async def _submit_prompt(page: Page, prompt: str) -> None:
+async def _submit_prompt(page: Page, prompt: str, acct_id: str = "") -> None:
     """Fill the prompt box and fire generate. Selector misses -> HTTP 502 with the env knob to set."""
     # فقط المنت «visible»: textarea مخفی reCAPTCHA (g-recaptcha-response) در DOM زودتر از کادر
     # واقعی می‌آید و `.first` ساده روی آن گیر می‌کرد (timeout 15s -> 502). Playwright 1.49: `>> visible=true`.
@@ -1780,12 +1788,21 @@ async def _submit_prompt(page: Page, prompt: str) -> None:
         except PlaywrightError as dbg_exc:
             snap = {"error": str(dbg_exc)[:120]}
         log.warning("[GEN-UI] prompt field miss: url=%s matches=%s visible=%s dom=%s", page.url, total, shown, snap)
+        events = _PAGE_EVENTS.get(acct_id, [])[-4:]
+        if isinstance(snap, dict) and "error" not in snap:
+            brief = (
+                f"text={str(snap.get('text', ''))[:80]!r} body={snap.get('bodyLen')} "
+                f"frames={snap.get('frames')} els={len(snap.get('els') or [])} "
+                f"btn={(snap.get('buttons') or [])[:6]}"
+            )
+        else:
+            brief = str(snap)[:150]
+        log.warning("[%s] [GEN-UI] page events: %s", acct_id, events)
         # _AccountDown: اکانت cooldown می‌گیرد، درخواست روی اکانت بعدی می‌رود و keepalive صفحه را
-        # از نو باز می‌کند. (HTTP 502 خام از origin توسط Cloudflare با صفحهٔ HTML جایگزین می‌شد و
-        # علت واقعی به ربات نمی‌رسید.)
+        # از نو باز می‌کند. (۵۰۲ خام از origin توسط Cloudflare با HTML جایگزین می‌شد.)
         raise _AccountDown(
-            f"prompt field not found/usable (matches={total}, visible={shown}, "
-            f"url={page.url}, dom={str(snap)[:400]}); اگر مشکل ادامه داشت FLOW_PROMPT_SELECTOR را ست کن."
+            f"prompt field missing url={page.url} matches={total} visible={shown} {brief} "
+            f"events={[e[:110] for e in events]}"
         ) from exc
 
     btn = (
@@ -1918,7 +1935,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     page.on("response", _on_response)
     timed_out = False
     try:
-        await _submit_prompt(page, prompt)
+        await _submit_prompt(page, prompt, acct.id)
         resp = await asyncio.wait_for(fut, timeout=UI_GEN_TIMEOUT_MS / 1000)
     except asyncio.TimeoutError:
         # صفحه ریست نمی‌شود: تولید ممکن است در پس‌زمینه تمام شود؛ watcher نتیجه را
@@ -2435,10 +2452,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     for acct in state.accounts:
         log.info("اکانت %s ← stem=%s", acct.id, acct.spec.stem)
 
+    log.info("⚙️  sw_raster=%s stealth=%s new_headless=%s gen_mode=%s", SW_RASTER_ON, STEALTH_ON, NEW_HEADLESS, GEN_MODE)
     async with async_playwright() as pw:
         state.browser = await _launch_chromium(
             pw,
             headless=True,
+            **({"channel": "chromium"} if NEW_HEADLESS else {}),
             args=[
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
@@ -2560,7 +2579,7 @@ def _all_unavailable(failures: list[tuple[str, str, str]]) -> HTTPException:
         return HTTPException(status_code=503, detail="هیچ اکانت فعالی در استخر نیست.")
     all_quota = all(reason == "quota" for _, reason, _ in failures)
     summary = "; ".join(f"{aid}:{reason}" for aid, reason, _ in failures)
-    last = (failures[-1][2] or "").replace("\n", " ")[:300]
+    last = (failures[-1][2] or "").replace("\n", " ")[:700]
     return HTTPException(
         status_code=429 if all_quota else 503,
         detail=f"همه‌ی اکانت‌ها ناموفق/غیرفعال‌اند ({summary}). آخرین خطا: {last}",
