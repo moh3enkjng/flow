@@ -1682,13 +1682,28 @@ async def _ensure_project_page(acct: Account, page: Page) -> None:
             raise _AccountDown(f"project {pid} redirected to {page.url}; rotate failed: {exc}") from exc
 
 
+async def _wait_prompt_field(page: Page, field) -> None:
+    """کادر پرامپت را منتظر می‌ماند. روی سرور کند، SPA ممکن است خالی (فقط «Skip to main content»)
+    مانده باشد؛ اگر در مهلت عادی نیامد، یک‌بار صفحه ریلود و با مهلت بلندتر دوباره صبر می‌کنیم."""
+    try:
+        await field.wait_for(state="visible", timeout=UI_ELEMENT_TIMEOUT_MS)
+        return
+    except PlaywrightTimeout:
+        log.warning("[GEN-UI] کادر پرامپت دیده نشد؛ ریلود صفحه و انتظار طولانی‌تر...")
+    try:
+        await _goto_settled(page, page.url)
+    except PlaywrightError as exc:
+        log.warning("[GEN-UI] ریلود صفحه ناموفق: %s", exc)
+    await field.wait_for(state="visible", timeout=max(UI_ELEMENT_TIMEOUT_MS, 45_000))
+
+
 async def _submit_prompt(page: Page, prompt: str) -> None:
     """Fill the prompt box and fire generate. Selector misses -> HTTP 502 with the env knob to set."""
     # فقط المنت «visible»: textarea مخفی reCAPTCHA (g-recaptcha-response) در DOM زودتر از کادر
     # واقعی می‌آید و `.first` ساده روی آن گیر می‌کرد (timeout 15s -> 502). Playwright 1.49: `>> visible=true`.
     field = page.locator(f"{PROMPT_SELECTOR} >> visible=true").first
     try:
-        await field.wait_for(state="visible", timeout=UI_ELEMENT_TIMEOUT_MS)
+        await _wait_prompt_field(page, field)
         await asyncio.sleep(random.uniform(0.3, 1.2))   # مکث انسانی قبل از کلیک
         await field.click(timeout=UI_ELEMENT_TIMEOUT_MS)
         # تایپِ انسانی: حرف‌به‌حرف با تأخیر تصادفی (مجموع ≈ ۳-۹ ثانیه)؛ fill فوریِ
