@@ -688,7 +688,10 @@ def _project_url(acct: Account, pid: str | None = None) -> str:
 # اینجا فقط به domcontentloaded سخت‌گیریم و networkidle فقط «تا جایی که شد» (بدون خطا) صبر می‌شود.
 # FLOW_SW_RASTER=1 → فلگ --disable-software-rasterizer حذف می‌شود (SwiftShader فعال می‌ماند).
 # با هر دو فلگ --disable-gpu و --disable-software-rasterizer بعضی صفحات سنگین فقط «سیاه» رسم می‌شوند.
-SW_RASTER_ON = os.environ.get("FLOW_SW_RASTER", "").strip() == "1"
+# پیش‌فرض: روشن. با --disable-gpu + --disable-software-rasterizer صفحهٔ Flow «سیاه» رندر می‌شد
+# (اسکرین‌شات مشکی، هیچ textarea/contenteditable در DOM → «prompt field not found»).
+# برای خاموش‌کردن: FLOW_SW_RASTER=0
+SW_RASTER_ON = os.environ.get("FLOW_SW_RASTER", "1").strip() != "0"
 NAV_TIMEOUT_MS = int(os.environ.get("FLOW_NAV_TIMEOUT_MS", "90000"))
 NAV_IDLE_MS = int(os.environ.get("FLOW_NAV_IDLE_MS", "20000"))
 
@@ -701,16 +704,26 @@ _CONSENT_BTN_RE = re.compile(
 
 
 async def _dismiss_overlays(page: Page) -> bool:
-    """اگر دکمهٔ رضایت/کوکی دیده شد کلیکش می‌کند؛ True = بسته شد. هرگز خطا نمی‌دهد."""
+    """اگر دکمهٔ رضایت/کوکی در DOM بود کلیکش می‌کند؛ True = بسته شد. هرگز خطا نمی‌دهد.
+    قبلاً فقط وقتی is_visible() بود کلیک می‌شد و خطا فقط در سطح debug لاگ می‌شد؛ در لاگ دیده شد که
+    «OK, got it» تا آخر در DOM می‌ماند. حالا: کلیک عادی → کلیک force → el.click() با JS."""
     try:
         btn = page.get_by_role("button", name=_CONSENT_BTN_RE).first
-        if await btn.is_visible():
-            await btn.click(timeout=3_000)
-            log.info("[UI] بنر کوکی/رضایت بسته شد (OK, got it)")
-            await asyncio.sleep(random.uniform(0.6, 1.4))
-            return True
+        if await btn.count() == 0:
+            return False
+        try:
+            if await btn.is_visible():
+                await btn.click(timeout=3_000)
+            else:
+                await btn.click(timeout=3_000, force=True)
+        except Exception as exc:
+            log.warning("[UI] کلیک عادی روی بنر رضایت نشد (%s)؛ تلاش با JS click", str(exc)[:120])
+            await btn.evaluate("el => el.click()")
+        log.info("[UI] بنر کوکی/رضایت بسته شد (OK, got it)")
+        await asyncio.sleep(random.uniform(0.6, 1.4))
+        return True
     except Exception as exc:
-        log.debug("[UI] dismiss overlay: %s", exc)
+        log.warning("[UI] dismiss overlay ناموفق: %s", str(exc)[:160])
     return False
 
 
@@ -1767,12 +1780,12 @@ async def _submit_prompt(page: Page, prompt: str) -> None:
         except PlaywrightError as dbg_exc:
             snap = {"error": str(dbg_exc)[:120]}
         log.warning("[GEN-UI] prompt field miss: url=%s matches=%s visible=%s dom=%s", page.url, total, shown, snap)
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"prompt field not found/usable (matches={total}, visible={shown}, url={page.url}, dom={snap}); "
-                "set FLOW_PROMPT_SELECTOR."
-            ),
+        # _AccountDown: اکانت cooldown می‌گیرد، درخواست روی اکانت بعدی می‌رود و keepalive صفحه را
+        # از نو باز می‌کند. (HTTP 502 خام از origin توسط Cloudflare با صفحهٔ HTML جایگزین می‌شد و
+        # علت واقعی به ربات نمی‌رسید.)
+        raise _AccountDown(
+            f"prompt field not found/usable (matches={total}, visible={shown}, "
+            f"url={page.url}, dom={str(snap)[:400]}); اگر مشکل ادامه داشت FLOW_PROMPT_SELECTOR را ست کن."
         ) from exc
 
     btn = (
@@ -1786,9 +1799,7 @@ async def _submit_prompt(page: Page, prompt: str) -> None:
         try:
             await field.press("Enter", timeout=UI_ELEMENT_TIMEOUT_MS)
         except PlaywrightTimeout as exc:
-            raise HTTPException(
-                status_code=502, detail="generate trigger failed; set FLOW_SUBMIT_SELECTOR."
-            ) from exc
+            raise _AccountDown("generate trigger failed; set FLOW_SUBMIT_SELECTOR.") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -2443,7 +2454,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "--use-mock-keychain",
                 # جلوگیری از جهش رم ناشی از رندرینگ گرافیکی (OOM kill)
                 "--disable-gpu",
-                *([] if SW_RASTER_ON else ["--disable-software-rasterizer"]),
+                *(["--enable-unsafe-swiftshader"] if SW_RASTER_ON else ["--disable-software-rasterizer"]),
                 "--mute-audio",
             ],
         )
@@ -2549,9 +2560,10 @@ def _all_unavailable(failures: list[tuple[str, str, str]]) -> HTTPException:
         return HTTPException(status_code=503, detail="هیچ اکانت فعالی در استخر نیست.")
     all_quota = all(reason == "quota" for _, reason, _ in failures)
     summary = "; ".join(f"{aid}:{reason}" for aid, reason, _ in failures)
+    last = (failures[-1][2] or "").replace("\n", " ")[:300]
     return HTTPException(
         status_code=429 if all_quota else 503,
-        detail=f"همه‌ی اکانت‌ها ناموفق/غیرفعال‌اند ({summary}).",
+        detail=f"همه‌ی اکانت‌ها ناموفق/غیرفعال‌اند ({summary}). آخرین خطا: {last}",
     )
 
 
