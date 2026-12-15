@@ -1831,6 +1831,147 @@ _LATE_RESULTS: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
 _PENDING_GENS: dict[str, float] = {}
 
 
+
+# ---------------------------------------------------------------------------
+# UI جدید Flow (چت‌ایجنت) — از کپچر واقعیِ ترافیک:
+#   ارسال  : batchexecute rpcids=Z9cAtf → پاسخ فوری با آیدی workflow هر عکس (وضعیت [6])
+#   پیگیری : rpcids=iFxMud هر ~۵ثانیه توسط خودِ صفحه → وضعیت [2] در حال ساخت، [3] تمام
+#            و آدرس عکس: https://lh3.googleusercontent.com/asb/<token>  (نه flow-content.google)
+# ساختار هر آیتم: [workflow_id, project_id, media_id, null, null, META, ...]
+#   META = [[ts], null×5, promptInfo, null, [STATUS], 1, IMAGE_URL, ...]
+# ---------------------------------------------------------------------------
+SUBMIT_RPC_ID = "Z9cAtf"
+POLL_RPC_ID = "iFxMud"
+GEN_SETTLE_S = float(os.environ.get("FLOW_GEN_SETTLE_S", "12"))   # بعد از اولین عکس، برای بقیه صبر کن
+_LH3_IMG_RE = re.compile(r"https://lh3\.googleusercontent\.com/asb/[A-Za-z0-9_-]+")
+
+
+def _gen_items(inner: Any) -> list[list]:
+    """inner[0] = لیست آیتم‌ها؛ فقط آیتم‌هایی که با UUID شروع می‌شوند."""
+    items = inner[0] if isinstance(inner, list) and inner and isinstance(inner[0], list) else []
+    return [
+        it for it in items
+        if isinstance(it, list) and it and isinstance(it[0], str) and _UUID_RE.match(it[0])
+    ]
+
+
+def _item_status(item: list) -> Optional[int]:
+    try:
+        return int(item[5][8][0])
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _item_image_url(item: list) -> Optional[str]:
+    for t in _walk_strings(item):
+        m = _LH3_IMG_RE.search(t)
+        if m:
+            return m.group(0)
+    return None
+
+
+class _GenTracker:
+    """پاسخ‌های Z9cAtf/iFxMud همین پرامپت را دنبال می‌کند و نتیجه را در self.fut می‌گذارد:
+    ("ok", [urls]) یا ("err", exception). Listener همگام است؛ خواندنِ بدنه در task انجام می‌شود."""
+
+    def __init__(self, acct_id: str, prompt_norm: str, loop: asyncio.AbstractEventLoop) -> None:
+        self.acct_id = acct_id
+        self.prompt_norm = prompt_norm
+        self.loop = loop
+        self.ids: list[str] = []
+        self.urls: dict[str, str] = {}
+        self.statuses: dict[str, int] = {}
+        self.fut: "asyncio.Future[tuple[str, Any]]" = loop.create_future()
+        self._settle: Optional[asyncio.TimerHandle] = None
+
+    def summary(self) -> str:
+        return f"submitted={bool(self.ids)} ids={len(self.ids)} done={len(self.urls)} statuses={self.statuses}"
+
+    def close(self) -> None:
+        if self._settle is not None:
+            self._settle.cancel()
+        if not self.fut.done():
+            self.fut.cancel()
+
+    def _finish(self, kind: str, payload: Any) -> None:
+        if self._settle is not None:
+            self._settle.cancel()
+        if not self.fut.done():
+            self.fut.set_result((kind, payload))
+
+    def _ok(self) -> None:
+        self._finish("ok", [self.urls[i] for i in self.ids if i in self.urls])
+
+    def _absorb(self, items: list[list]) -> None:
+        for it in items:
+            wf = it[0]
+            st = _item_status(it)
+            if st is not None and self.statuses.get(wf) != st:
+                self.statuses[wf] = st
+                log.info("[%s] [GEN-UI] workflow %s status=%s", self.acct_id, wf[:8], st)
+            url = _item_image_url(it)
+            if url:
+                self.urls.setdefault(wf, url)
+        if self.ids and all(i in self.urls for i in self.ids):
+            self._ok()
+        elif self.urls and self._settle is None:
+            self._settle = self.loop.call_later(GEN_SETTLE_S, self._ok)
+
+    def on_response(self, resp: PlaywrightResponse) -> None:
+        try:
+            req = resp.request
+            if req.method != "POST" or BATCH_PATH not in resp.url:
+                return
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(resp.url).query)
+            rpc = ",".join(qs.get("rpcids", [])).split(",")
+            if SUBMIT_RPC_ID in rpc and not self.ids:
+                if MATCH_PROMPT_IN_RPC and not _payload_has_prompt(req.post_data, self.prompt_norm):
+                    return
+                self.loop.create_task(self._on_submit(resp))
+            elif POLL_RPC_ID in rpc and self.ids:
+                self.loop.create_task(self._on_poll(resp))
+        except Exception:
+            pass
+
+    async def _on_submit(self, resp: PlaywrightResponse) -> None:
+        try:
+            body = _strip_xssi(await resp.text())
+        except PlaywrightError:
+            return
+        if self.ids or self.fut.done():
+            return
+        status = resp.status
+        log.info("[%s] [GEN-UI] Z9cAtf response status=%d len=%d", self.acct_id, status, len(body))
+        if status == 429:
+            return self._finish("err", _QuotaError("HTTP 429 from Flow"))
+        if status in (401, 403):
+            return self._finish("err", _AuthError(f"Flow session rejected (HTTP {status})"))
+        items = _gen_items(_parse_batch_rpc(body, SUBMIT_RPC_ID))
+        if items:
+            self.ids = [it[0] for it in items]
+            self._absorb(items)
+            return
+        # تولید شروع نشد
+        if QUOTA_RE.search(body):
+            return self._finish("err", _QuotaError(f"quota: {_short(body, 150)}"))
+        if len(body) < BUGGED_RESPONSE_MAX_LEN:
+            return self._finish("err", _BuggedProject(f"len={len(body)}"))
+        if SAFETY_RE.search(body):
+            return self._finish("err", HTTPException(
+                status_code=422, detail=f"generation blocked (safety/policy): {_rpc_error_reason(body)}"))
+        self._finish("err", HTTPException(
+            status_code=422, detail=f"Flow did not start a generation: {_rpc_error_reason(body)}"))
+
+    async def _on_poll(self, resp: PlaywrightResponse) -> None:
+        try:
+            body = _strip_xssi(await resp.text())
+        except PlaywrightError:
+            return
+        mine = [it for it in _gen_items(_parse_batch_rpc(body, POLL_RPC_ID)) if it[0] in self.ids]
+        if mine:
+            self._absorb(mine)
+
+
 def _late_get(prompt_norm: str) -> dict | None:
     hit = _LATE_RESULTS.get(prompt_norm)
     if not hit:
@@ -1843,14 +1984,18 @@ def _late_get(prompt_norm: str) -> dict | None:
 
 
 def _watch_late_generation(acct: Account, page: Page, fut: "asyncio.Future[PlaywrightResponse]",
-                           prompt_norm: str, listener) -> None:
-    """پس از 504: listener را نگه می‌دارد و تا LATE_RESULT_WAIT_S منتظر پاسخ می‌ماند."""
+                           prompt_norm: str, listener, tracker: "_GenTracker | None" = None) -> None:
+    """پس از 504: listenerها را نگه می‌دارد و تا LATE_RESULT_WAIT_S منتظر نتیجه می‌ماند."""
     _PENDING_GENS[prompt_norm] = time.monotonic()
 
     def _cleanup() -> None:
         _PENDING_GENS.pop(prompt_norm, None)
         with suppress(Exception):
             page.remove_listener("response", listener)
+        if tracker is not None:
+            with suppress(Exception):
+                page.remove_listener("response", tracker.on_response)
+            tracker.close()
         if not fut.done():
             fut.cancel()
         while len(_LATE_RESULTS) > 50:
@@ -1858,18 +2003,29 @@ def _watch_late_generation(acct: Account, page: Page, fut: "asyncio.Future[Playw
 
     async def _w() -> None:
         try:
-            resp = await asyncio.wait_for(fut, timeout=LATE_RESULT_WAIT_S)
-            raw = await resp.text()
-            body = _strip_xssi(raw)
-            url = _extract_rpc_image_url(body)
-            if url:
-                _LATE_RESULTS[prompt_norm] = (time.monotonic(), {
-                    "status": "success", "image_url": url, "late": True,
-                    "account_id": acct.id, "project_id": acct.project_id,
-                })
-                log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام ثبت شد: %s", acct.id, url[:80])
+            waiters = {fut} if tracker is None else {fut, tracker.fut}
+            done, _pending = await asyncio.wait(
+                waiters, timeout=LATE_RESULT_WAIT_S, return_when=asyncio.FIRST_COMPLETED
+            )
+            result: dict[str, Any] | None = None
+            if fut in done and not fut.cancelled():
+                raw = await fut.result().text()
+                url = _extract_rpc_image_url(_strip_xssi(raw))
+                if url:
+                    result = {"status": "success", "image_url": url, "late": True,
+                              "account_id": acct.id, "project_id": acct.project_id}
+            elif tracker is not None and tracker.fut in done and not tracker.fut.cancelled():
+                kind, payload = tracker.fut.result()
+                if kind == "ok" and payload:
+                    result = {"status": "success", "image_url": payload[0], "image_urls": payload,
+                              "source": "agent", "late": True,
+                              "account_id": acct.id, "project_id": acct.project_id}
+            if result:
+                _LATE_RESULTS[prompt_norm] = (time.monotonic(), result)
+                log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام ثبت شد: %s", acct.id, result["image_url"][:80])
             else:
-                log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام بدون عکس بود.", acct.id)
+                log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام بدون عکس بود%s.", acct.id,
+                         f" ({tracker.summary()})" if tracker else "")
         except Exception:
             pass
         finally:
@@ -1932,20 +2088,33 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         if not fut.done() and _is_gen_response(resp, prompt_norm):
             fut.set_result(resp)
 
-    page.on("response", _on_response)
+    tracker = _GenTracker(acct.id, prompt_norm, loop)
+    page.on("response", _on_response)          # مسیر قدیمی: ogiZ0b
+    page.on("response", tracker.on_response)   # UI جدید: Z9cAtf + iFxMud
     timed_out = False
+    resp: Optional[PlaywrightResponse] = None
+    trk: Optional[tuple[str, Any]] = None
     try:
         await _submit_prompt(page, prompt, acct.id)
-        resp = await asyncio.wait_for(fut, timeout=UI_GEN_TIMEOUT_MS / 1000)
+        done, _pending = await asyncio.wait(
+            {fut, tracker.fut}, timeout=UI_GEN_TIMEOUT_MS / 1000, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not done:
+            raise asyncio.TimeoutError
+        if fut in done:
+            resp = fut.result()
+        else:
+            trk = tracker.fut.result()
     except asyncio.TimeoutError:
         # صفحه ریست نمی‌شود: تولید ممکن است در پس‌زمینه تمام شود؛ watcher نتیجه را
         # کش می‌کند و تلاشِ مجددِ همان پرامپت همان عکس را برمی‌دارد.
         timed_out = True
-        _watch_late_generation(acct, page, fut, prompt_norm, _on_response)
+        log.warning("[%s] [GEN-UI] timeout: %s", acct.id, tracker.summary())
+        _watch_late_generation(acct, page, fut, prompt_norm, _on_response, tracker)
         raise HTTPException(
             status_code=504,
             detail=(
-                f"no ogiZ0b response within {UI_GEN_TIMEOUT_MS}ms; generation may still "
+                f"no result within {UI_GEN_TIMEOUT_MS}ms ({tracker.summary()}); generation may still "
                 f"finish in the background — retry the same prompt within "
                 f"{int(LATE_RESULT_TTL_S)}s to pick up the image."
             ),
@@ -1957,8 +2126,22 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     finally:
         if not timed_out:
             page.remove_listener("response", _on_response)
+            page.remove_listener("response", tracker.on_response)
             if not fut.done():
                 fut.cancel()
+            tracker.close()
+
+    if resp is None:
+        kind, payload = trk  # type: ignore[misc]
+        if kind == "err":
+            raise payload
+        urls: list[str] = payload
+        log.info("[%s] [GEN-UI] %d عکس از iFxMud: %s", acct.id, len(urls), urls[0][:80])
+        await _save_live_cookies(acct)
+        out = {"status": "success", "image_url": urls[0], "image_urls": urls, "source": "agent"}
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     status = resp.status
     try:
