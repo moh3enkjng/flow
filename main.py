@@ -1829,6 +1829,11 @@ LATE_RESULT_TTL_S = float(os.environ.get("FLOW_LATE_RESULT_TTL_S", "600"))
 LATE_RESULT_WAIT_S = float(os.environ.get("FLOW_LATE_RESULT_WAIT_S", "240"))
 _LATE_RESULTS: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
 _PENDING_GENS: dict[str, float] = {}
+# اگر پاسخ از حدِ زمانیِ پروکسی (Cloudflare ~۷۰ث) رد شود، ربات ۵۰۴ می‌گیرد؛ نتیجه‌ی کند را کش می‌کنیم
+# و تلاش مجدد با همان پرامپت منتظر نتیجه‌ی در جریان می‌ماند (تولید دوباره نمی‌شود).
+FLOW_SLOW_CACHE_S = float(os.environ.get("FLOW_SLOW_CACHE_S", "45"))
+FLOW_INFLIGHT_WAIT_S = float(os.environ.get("FLOW_INFLIGHT_WAIT_S", "45"))
+_INFLIGHT_GENS: dict[str, float] = {}
 
 
 
@@ -1842,7 +1847,7 @@ _PENDING_GENS: dict[str, float] = {}
 # ---------------------------------------------------------------------------
 SUBMIT_RPC_ID = "Z9cAtf"
 POLL_RPC_ID = "iFxMud"
-GEN_SETTLE_S = float(os.environ.get("FLOW_GEN_SETTLE_S", "12"))   # بعد از اولین عکس، برای بقیه صبر کن
+GEN_SETTLE_S = float(os.environ.get("FLOW_GEN_SETTLE_S", "5"))   # بعد از اولین عکس، برای بقیه صبر کن
 _LH3_IMG_RE = re.compile(r"https://lh3\.googleusercontent\.com/asb/[A-Za-z0-9_-]+")
 
 
@@ -2066,7 +2071,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     # همان پرامپت همین الان در حال تولید است؟ (تکرار هم‌زمان بعد از 504) → منتظرش بمان
     pend_ts = _PENDING_GENS.get(prompt_norm)
     if pend_ts and time.monotonic() - pend_ts < LATE_RESULT_WAIT_S:
-        deadline = time.monotonic() + max(1.0, LATE_RESULT_WAIT_S - (time.monotonic() - pend_ts))
+        deadline = time.monotonic() + max(1.0, min(FLOW_INFLIGHT_WAIT_S, LATE_RESULT_WAIT_S - (time.monotonic() - pend_ts)))
         while time.monotonic() < deadline:
             await asyncio.sleep(1.0)
             cached = _late_get(prompt_norm)
@@ -2821,7 +2826,103 @@ async def generate_image(req: GenerateRequest) -> dict[str, Any]:
     اکانت بعدیِ فعال به‌صورت Round-Robin انتخاب می‌شود. اگر سهمیه‌اش تمام شده باشد یا
     نشستش باطل باشد، موقتاً غیرفعال می‌شود و همان درخواست فوراً روی اکانت بعدی اجرا می‌شود.
     """
-    return await _dispatch(req, _run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
+    pn = " ".join((req.prompt or "").split())
+    hit = _late_get(pn)
+    if hit:
+        return dict(hit)
+    if pn in _INFLIGHT_GENS:
+        # همین پرامپت همین الان در حال تولید است (تکرارِ ربات بعد از ۵۰۴) → منتظر نتیجه بمان
+        deadline = time.monotonic() + FLOW_INFLIGHT_WAIT_S
+        while pn in _INFLIGHT_GENS and time.monotonic() < deadline:
+            await asyncio.sleep(1.0)
+            hit = _late_get(pn)
+            if hit:
+                return dict(hit)
+        hit = _late_get(pn)
+        if hit:
+            return dict(hit)
+        if pn in _INFLIGHT_GENS:
+            raise HTTPException(
+                status_code=504,
+                detail="generation still running; retry the same prompt shortly to pick up the result.",
+            )
+    _t0 = time.monotonic()
+    _INFLIGHT_GENS[pn] = _t0
+    try:
+        res = await _dispatch(req, _run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
+        if isinstance(res, dict) and res.get("image_url") and time.monotonic() - _t0 > FLOW_SLOW_CACHE_S:
+            _LATE_RESULTS[pn] = (time.monotonic(), {**res, "late": True})
+        return res
+    finally:
+        if _INFLIGHT_GENS.get(pn) == _t0:
+            _INFLIGHT_GENS.pop(pn, None)
+
+
+# ---------------------------------------------------------------------------
+# POST /generate_async + GET /generate_async/{job_id}
+# بدون وابستگی به حد زمانی پروکسی (Cloudflare ۵۰۴): شروع فوری، پیگیری با polling.
+# ---------------------------------------------------------------------------
+
+JOB_TTL_S = float(os.environ.get("FLOW_JOB_TTL_S", "900"))
+JOBS_MAX = 200
+_JOBS: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+
+
+def _jobs_gc() -> None:
+    now = time.monotonic()
+    for jid in [k for k, v in _JOBS.items() if v.get("done_at") and now - v["done_at"] > JOB_TTL_S]:
+        _JOBS.pop(jid, None)
+    while len(_JOBS) > JOBS_MAX:
+        _JOBS.popitem(last=False)
+
+
+async def _run_job(job_id: str, req: GenerateRequest) -> None:
+    job = _JOBS.get(job_id)
+    if job is None:
+        return
+    try:
+        res = await _dispatch(req, _run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
+        if isinstance(res, dict) and res.get("image_url"):
+            job.update(status="success", result=res)
+        else:
+            job.update(status="error", http_status=502, detail=f"no image in result: {str(res)[:200]}")
+    except HTTPException as exc:
+        job.update(status="error", http_status=exc.status_code, detail=str(exc.detail)[:400])
+    except Exception as exc:  # noqa: BLE001
+        log.exception("[JOB %s] خطا", job_id[:8])
+        job.update(status="error", http_status=500, detail=f"{type(exc).__name__}: {exc}"[:400])
+    finally:
+        job["done_at"] = time.monotonic()
+
+
+@app.post(
+    "/generate_async",
+    summary="شروع تولید تصویر (فوری؛ نتیجه با GET /generate_async/{job_id})",
+    dependencies=[Depends(_require_token)],
+)
+async def generate_async(req: GenerateRequest) -> dict[str, Any]:
+    _jobs_gc()
+    job_id = uuid.uuid4().hex
+    _JOBS[job_id] = {"status": "pending", "created": time.monotonic(), "done_at": None}
+    asyncio.get_running_loop().create_task(_run_job(job_id, req))
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.get(
+    "/generate_async/{job_id}",
+    summary="وضعیت/نتیجهٔ یک job تولید تصویر",
+    dependencies=[Depends(_require_token)],
+)
+async def generate_async_result(job_id: str) -> dict[str, Any]:
+    job = _JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="unknown job (expired or service restarted)")
+    st = job["status"]
+    if st == "pending":
+        return {"status": "pending", "elapsed_s": round(time.monotonic() - job["created"], 1)}
+    if st == "success":
+        return dict(job["result"])
+    return {"status": "error", "http_status": job.get("http_status", 500), "detail": job.get("detail", "")}
 
 
 # ---------------------------------------------------------------------------
