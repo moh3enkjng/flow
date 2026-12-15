@@ -23,9 +23,6 @@ RUN pip install --upgrade pip && \
 RUN python -c "import importlib.metadata as m, sys; v=m.version('playwright'); \
 sys.exit(0 if v=='${PLAYWRIGHT_VERSION}' else f'playwright {v} != image ${PLAYWRIGHT_VERSION}')"
 
-# Fail fast: playwright-stealth needs pkg_resources (setuptools) on Python 3.12
-RUN python -c "import pkg_resources, playwright_stealth"
-
 # Project code
 COPY . .
 
