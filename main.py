@@ -100,6 +100,7 @@ import urllib.parse
 import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager, closing, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Iterator, Optional
 
@@ -2177,6 +2178,47 @@ class EditRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# گزارش مرحله‌های واقعیِ کار (برای نوار پیشرفتِ ربات)
+#   هر pipeline با _jstep(key, label) اعلام می‌کند «الان کجاست»؛ ربات از GET /generate_async/{job_id}
+#   فهرست کاملِ مرحله‌ها (با مدت‌زمان هر مرحله) را می‌گیرد و نشان می‌دهد. خارج از job (مثلاً /generate قدیمی) بی‌اثر است.
+#   کلیدها: queue, failover, session, rotate, page, settings, upload, captcha, submit, model, result, fetch
+# ---------------------------------------------------------------------------
+_JOB_CTX: "ContextVar[Optional[dict[str, Any]]]" = ContextVar("flow_job_ctx", default=None)
+_JSTEPS_MAX = 40
+
+
+def _jstep(key: str, label: str, detail: str = "") -> None:
+    job = _JOB_CTX.get()
+    if job is None:
+        return
+    now = time.monotonic()
+    steps = job.setdefault("steps", [])
+    if steps and steps[-1]["t1"] is None:
+        steps[-1]["t1"] = now
+    if len(steps) >= _JSTEPS_MAX:
+        return
+    steps.append({"key": key, "label": label, "detail": detail, "t0": now, "t1": None})
+
+
+def _jdetail(detail: str) -> None:
+    job = _JOB_CTX.get()
+    if job is None:
+        return
+    steps = job.get("steps") or []
+    if steps and steps[-1]["t1"] is None:
+        steps[-1]["detail"] = detail
+
+
+def _jsteps_view(job: dict[str, Any]) -> list[dict[str, Any]]:
+    now = time.monotonic()
+    return [
+        {"key": s["key"], "label": s["label"], "detail": s.get("detail") or "",
+         "secs": round((s["t1"] or now) - s["t0"], 1), "done": s["t1"] is not None}
+        for s in (job.get("steps") or [])
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Pipeline (single attempt on one account)
 # ---------------------------------------------------------------------------
 
@@ -3391,6 +3433,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
             detail="generation still running; retry the same prompt to pick up the result.",
         )
 
+    _jstep("page", "آماده‌سازی صفحهٔ Google Flow")
     await _ensure_project_page(acct, page)
     # خطای قدیمیِ UI (از تلاش قبلی) روی صفحه مانده؟ چتِ خراب‌شده را با ریلود تازه کن تا پرامپتِ جدید
     # روی نشستِ مرده نرود. اگر تولیدِ دیگری در پس‌زمینه است (late-result) ریلود نمی‌کنیم.
@@ -3412,6 +3455,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         except RuntimeError as exc:
             raise _AccountDown(f"not inside a project (url={page.url}); rotate failed: {exc}") from exc
 
+    _jstep("settings", "تنظیم نسبت و تعداد عکس")
     await _ensure_image_count(page, acct.id, ratio)   # فقط ۱ عکس (سهمیه‌ی Flow دو برابر مصرف نشود) + نسبت انتخاب‌شده
 
     loop = asyncio.get_running_loop()
@@ -3431,7 +3475,9 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
         tracker.err_baseline = (await _ui_error_probe(page))[0]
         tracker.start_dom_watch(page, set(await _dom_image_urls(page)))
         tracker.submit_t0 = time.time()
+        _jstep("submit", "وارد کردن پرامپت و ارسال به Flow")
         await _submit_prompt(page, prompt, acct.id)
+        _jstep("model", "منتظر ساخت عکس توسط مدل")
         done, _pending = await asyncio.wait(
             {fut, tracker.fut}, timeout=UI_GEN_TIMEOUT_MS / 1000, return_when=asyncio.FIRST_COMPLETED
         )
@@ -3481,6 +3527,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
                 fut.cancel()
             tracker.close()
 
+    _jstep("result", "دریافت و بررسی نتیجه")
     if resp is None:
         kind, payload = trk  # type: ignore[misc]
         if kind == "err":
@@ -3858,12 +3905,14 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
     ref_ids: list[str] = []
     wf_id = ""
     for i, (b64, mime, fname) in enumerate(uploads):
+        _jstep("upload", f"آپلود عکس {i + 1} از {len(uploads)}" if len(uploads) > 1 else "آپلود عکس به Flow")
         mid, wf = await _upload_reference_ex(acct, page, pid, b64, mime, fname)
         ref_ids.append(mid)
         if i == 0:
             wf_id = wf
     src_path = f"/project/{pid}/edit/{wf_id}"
 
+    _jstep("captcha", "گرفتن توکن امنیتی (reCAPTCHA)")
     token = await _get_recaptcha_token(page, RECAPTCHA_ACTION)
     seed = req.seed if req.seed is not None else random.randint(100_000_000, 999_999_999)
     prompt = req.prompt.strip()
@@ -3871,6 +3920,7 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
              acct.id, seed, aspect_val, len(ref_ids), EDIT_MODEL, prompt)
 
     inner = _build_editor_inner(pid, wf_id, prompt, seed, aspect_val, token, ref_ids[0], ref_ids[1:])
+    _jstep("submit", "ثبت درخواست ادیت در Flow")
     raw = await _batch_fetch(acct, page, EDIT_RPC_ID, inner, pid, GENERATE_TIMEOUT_MS, "edit",
                              source_path=src_path, headers=_EDIT_HEADERS)
     log.info("[%s] [EDIT] %s پاسخ دریافت شد (len=%d)", acct.id, EDIT_RPC_ID, len(raw))
@@ -3888,6 +3938,7 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=f"ثبت ادیت ناموفق. پاسخ خام: {_short(raw, 200)}")
     log.info("[%s] [EDIT] ادیت ثبت شد → gen_id=%s؛ شروع پول %s", acct.id, gen_id, POLL_RPC_ID)
 
+    _jstep("model", "منتظر ادیت عکس توسط مدل")
     deadline = time.monotonic() + EDIT_POLL_TIMEOUT_S
     urls: list[str] = []
     polls = 0
@@ -3896,6 +3947,7 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
         polls += 1
         praw = await _batch_fetch(acct, page, POLL_RPC_ID, [[gen_id], None, None, [1]], pid, 30_000,
                                   "edit-poll", source_path=src_path)
+        _jdetail(f"بررسی شمارهٔ {polls}")
         urls = _extract_image_urls(praw, tuple(ref_ids))
         if urls:
             break
@@ -3910,6 +3962,7 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
         log.warning("[%s] [EDIT] پول بعد از %d بار نتیجه نداد. آخرین پاسخ: %s", acct.id, polls, _short(praw, 300))
         raise HTTPException(status_code=504, detail=f"ادیت در {EDIT_POLL_TIMEOUT_S:.0f}s آماده نشد (gen_id={gen_id}).")
 
+    _jstep("result", "دریافت و بررسی نتیجه")
     log.info("[%s] [EDIT] ✅ %d تصویر پس از %d پول: %s", acct.id, len(urls), polls, urls[0][:80])
     await _save_live_cookies(acct)
     return {
@@ -3935,10 +3988,12 @@ async def _run_edit_pipeline(acct: Account, req: EditRequest) -> dict[str, Any]:
         uploads.append((extra, "image/jpeg", f"IMG_{random.randint(1000, 9999)}.jpeg"))
 
     ref_ids: list[str] = []
-    for b64, mime, fname in uploads:
+    for _i, (b64, mime, fname) in enumerate(uploads):
+        _jstep("upload", f"آپلود عکس {_i + 1} از {len(uploads)}" if len(uploads) > 1 else "آپلود عکس به Flow")
         ref_ids.append(await _upload_reference(acct, page, pid, b64, mime, fname))
 
     # ── 2. reCAPTCHA تازه برای تولید ────────────────────────────────
+    _jstep("captcha", "گرفتن توکن امنیتی (reCAPTCHA)")
     token = await _get_recaptcha_token(page, RECAPTCHA_ACTION)
     log.info("[%s] [EDIT] توکن reCAPTCHA دریافت شد (len=%d)", acct.id, len(token))
 
@@ -3952,6 +4007,7 @@ async def _run_edit_pipeline(acct: Account, req: EditRequest) -> dict[str, Any]:
     inner = _build_edit_inner(
         pid, prompt, seed, req.aspect_ratio, req.count, req.thinking_level, token, ref_ids
     )
+    _jstep("model", "ثبت درخواست و منتظر ادیت توسط مدل")
     raw_text = await _batch_fetch(acct, page, RPC_ID, inner, pid, GENERATE_TIMEOUT_MS, "edit")
     log.info("[%s] [EDIT] پاسخ batchexecute دریافت شد (len=%d)", acct.id, len(raw_text))
     log.debug("[%s] [EDIT-RAW] %.300s", acct.id, raw_text)
@@ -3999,6 +4055,8 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
     اجرای pipeline (پیش‌فرض: تولید) روی یک اکانت (با lock اختصاصی خودش).
     _AccountUnavailable به caller (failover) پرت می‌شود؛ HTTPException مستقیم به کلاینت.
     """
+    if acct.lock.locked():
+        _jdetail("اکانت مشغول کارِ قبلیه؛ منتظر نوبت")
     async with acct.lock:
         page = acct.page
         if page is None or page.is_closed():
@@ -4009,6 +4067,7 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
         # ── چرخش پیش‌دستانه‌ی پروژه ───────────────────────────────────
         if acct.image_count >= MAX_IMAGES_PER_PROJECT:
             try:
+                _jstep("rotate", "ساخت پروژهٔ تازه در Flow (پروژهٔ قبلی پر شده)")
                 await _rotate_project(acct, f"سقف {MAX_IMAGES_PER_PROJECT} تصویر پر شد")
             except _AccountUnavailable:
                 raise
@@ -4020,6 +4079,7 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
         bugged_retried = False
         auth_retried = False
         while True:
+            _jstep("session", "آماده‌سازی اکانت و شروع کار")
             try:
                 result = await pipeline(acct, req)
             except _BuggedProject as bug:
@@ -4031,6 +4091,7 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
                     )
                 bugged_retried = True
                 try:
+                    _jstep("rotate", "پاسخ خراب بود؛ ساخت پروژهٔ تازه و تلاش دوباره")
                     await _rotate_project(acct, "پاسخ باگ‌خورده")
                 except _AccountUnavailable:
                     raise
@@ -5191,6 +5252,8 @@ async def _acquire_account(tried: set[str]) -> Account | None:
     و بعد کم‌بارترین را می‌دهد (صفِ کوتاه). آزادسازی: _dispatch → finally.
     """
     deadline = time.monotonic() + BUSY_WAIT_S
+    if not tried:
+        _jstep("queue", "گرفتن اکانت آزاد از استخر")
     while True:
         acct = state.pick(tried)
         if acct is None:
@@ -5201,6 +5264,7 @@ async def _acquire_account(tried: set[str]) -> Account | None:
                 log.warning("همهٔ اکانت‌ها مشغول‌اند؛ درخواست روی صفِ کوتاه می‌رود (%s).", acct.id)
             acct.pending += 1
             return acct
+        _jdetail("همهٔ اکانت‌ها مشغول‌اند؛ منتظر آزاد شدن یکی")
         await asyncio.sleep(min(0.5, remaining))
 
 
@@ -5219,6 +5283,7 @@ async def _dispatch(req: Any, pipeline: Any) -> dict[str, Any]:
             acct.disable(exc.reason, exc.cooldown_s, str(exc))
             failures.append((acct.id, exc.reason, str(exc)))
             log.warning("[%s] failover → اکانت بعدی (%s)", acct.id, exc.reason)
+            _jstep("failover", "اکانت قبلی در دسترس نبود؛ رفتن به اکانتِ بعدی")
         finally:
             acct.pending = max(0, acct.pending - 1)      # آزادسازیِ رزرو (حتی با خطا/کنسل)
 
@@ -5284,13 +5349,17 @@ def _jobs_gc() -> None:
         _JOBS.popitem(last=False)
 
 
-async def _run_job(job_id: str, req: GenerateRequest) -> None:
+async def _run_job(job_id: str, req: Any, pipeline: Any = None) -> None:
+    """job پس‌زمینه برای ساخت (پیش‌فرض) یا ادیت (pipeline=_run_edit_pipeline). مرحله‌ها با _jstep در job ثبت می‌شوند."""
     job = _JOBS.get(job_id)
     if job is None:
         return
+    _JOB_CTX.set(job)       # create_task کانتکست را کپی کرده؛ این مقدار فقط برای همین job است
     try:
-        res = await _dispatch(req, _run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
+        pipe = pipeline or (_run_pipeline_rpc if GEN_MODE == "rpc" else _run_pipeline)
+        res = await _dispatch(req, pipe)
         if isinstance(res, dict) and res.get("image_url"):
+            _jstep("fetch", "دریافت عکس نهایی از Flow")
             res = await _proxy_images(res)
             job.update(status="success", result=res)
         else:
@@ -5301,7 +5370,11 @@ async def _run_job(job_id: str, req: GenerateRequest) -> None:
         log.exception("[JOB %s] خطا", job_id[:8])
         job.update(status="error", http_status=500, detail=f"{type(exc).__name__}: {exc}"[:400])
     finally:
-        job["done_at"] = time.monotonic()
+        now = time.monotonic()
+        _st = job.get("steps") or []
+        if _st and _st[-1]["t1"] is None:
+            _st[-1]["t1"] = now
+        job["done_at"] = now
 
 
 @app.post(
@@ -5328,7 +5401,8 @@ async def generate_async_result(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="unknown job (expired or service restarted)")
     st = job["status"]
     if st == "pending":
-        return {"status": "pending", "elapsed_s": round(time.monotonic() - job["created"], 1)}
+        return {"status": "pending", "elapsed_s": round(time.monotonic() - job["created"], 1),
+                "steps": _jsteps_view(job)}
     if st == "success":
         return dict(job["result"])
     return {"status": "error", "http_status": job.get("http_status", 500), "detail": job.get("detail", "")}
@@ -5377,6 +5451,12 @@ async def _clean_b64(value: str, field_name: str) -> str:
     dependencies=[Depends(_require_token)],
 )
 async def edit_image(req: EditRequest) -> dict[str, Any]:
+    req = await _prepare_edit_req(req)
+    return await _proxy_images(await _dispatch(req, _run_edit_pipeline))
+
+
+async def _prepare_edit_req(req: EditRequest) -> EditRequest:
+    """اعتبارسنجی/پاک‌سازی بدنهٔ ادیت (مشترک بین /edit و /edit_async)."""
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="پرامپت خالی است.")
     req.count = min(req.count, IMAGE_COUNT)   # سهمیه‌ی Flow: فقط به‌اندازه‌ی FLOW_IMAGE_COUNT
@@ -5385,7 +5465,21 @@ async def edit_image(req: EditRequest) -> dict[str, Any]:
         await _clean_b64(x, f"extra_images_b64[{i}]")
         for i, x in enumerate(req.extra_images_b64[:EDIT_MAX_REFS])
     ]
-    return await _proxy_images(await _dispatch(req, _run_edit_pipeline))
+    return req
+
+
+@app.post(
+    "/edit_async",
+    summary="شروع ادیت تصویر (فوری؛ نتیجه و مرحله‌ها با GET /generate_async/{job_id})",
+    dependencies=[Depends(_require_token)],
+)
+async def edit_async(req: EditRequest) -> dict[str, Any]:
+    req = await _prepare_edit_req(req)
+    _jobs_gc()
+    job_id = uuid.uuid4().hex
+    _JOBS[job_id] = {"status": "pending", "created": time.monotonic(), "done_at": None, "kind": "edit"}
+    asyncio.get_running_loop().create_task(_run_job(job_id, req, _run_edit_pipeline))
+    return {"job_id": job_id, "status": "pending"}
 
 
 # ---------------------------------------------------------------------------
