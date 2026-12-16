@@ -28,7 +28,8 @@ FastAPI + Playwright (async) | Python 3.11+
 معماری:
   - یک Browser مشترک؛ برای هر اکانت یک BrowserContext + Page مجزا
   - هر اکانت: lock، project_id، image_count، boot_cache، فایل live و keepalive اختصاصی
-  - /generate: Round-Robin + failover خودکار روی خطای سهمیه/احراز هویت
+  - /generate: توزیع بین اکانت‌ها (اول بیکارترین، بعد Round-Robin) + failover خودکار روی خطای سهمیه/احراز هویت
+    اکانتی که به سقف ساخت (سهمیه) بخورد QUOTA_COOLDOWN_S (پیش‌فرض ۳ ساعت) کنار می‌رود و با ری‌استارت هم برمی‌گردد
   - /edit: آپلود عکس (maseQ) + تولید با referenceImageMediaIds، همان pool و failover
   - /generate (پیش‌فرض FLOW_GEN_MODE=ui): پرامپت داخل UI تایپ و submit می‌شود و URL تصویر از
     پاسخ شبکه‌ی batchexecute (ogiZ0b) که خود صفحه می‌فرستد گرفته می‌شود (listener روی page)
@@ -387,7 +388,8 @@ PROJECT_ID_RE = re.compile(r"/project/([0-9a-fA-F\-]{36})")
 # --- Keepalive / pool ------------------------------------------------------
 KEEPALIVE_INTERVAL_S = int(os.environ.get("KEEPALIVE_INTERVAL_S", "600"))
 AUTH_COOLDOWN_S = int(os.environ.get("AUTH_COOLDOWN_S", "900"))
-QUOTA_COOLDOWN_S = int(os.environ.get("QUOTA_COOLDOWN_S", "3600"))
+# اکانتی که به سقف ساخت (سهمیه) خورد این‌قدر ثانیه کنار می‌رود (پیش‌فرض ۳ ساعت). با env قابل‌تغییر است.
+QUOTA_COOLDOWN_S = int(os.environ.get("QUOTA_COOLDOWN_S", "10800"))
 PAGE_COOLDOWN_S = int(os.environ.get("PAGE_COOLDOWN_S", "120"))
 # همهٔ اکانت‌ها مشغول بودند؟ این‌قدر برای آزاد شدن صبر کن (backpressure) بعد 503.
 BUSY_WAIT_S = float(os.environ.get("FLOW_BUSY_WAIT_S", "90"))
@@ -416,7 +418,7 @@ GENERATE_TIMEOUT_MS = 120_000  # 2 minutes for full generation
 # "ui": type prompt into the page, click generate, sniff the page's own ogiZ0b response.
 # "rpc": legacy path (window.fetch + reCAPTCHA token). Only this one honors seed / aspect_ratio.
 GEN_MODE = os.environ.get("FLOW_GEN_MODE", "ui").strip().lower()
-UI_GEN_TIMEOUT_MS = int(os.environ.get("FLOW_UI_GEN_TIMEOUT_MS", "60000"))   # gen takes ~15-25s
+UI_GEN_TIMEOUT_MS = int(os.environ.get("FLOW_UI_GEN_TIMEOUT_MS", "180000"))  # معمولاً 15-60s؛ صف Flow گاهی کندتر است
 UI_ELEMENT_TIMEOUT_MS = int(os.environ.get("FLOW_UI_ELEMENT_TIMEOUT_MS", "15000"))
 UI_SUBMIT_TIMEOUT_MS = 4_000
 # Flow (Angular) بعد از networkidle هم می‌تواند client-side به صفحه‌ی خانه ریدایرکت کند (پروژه‌ی نامعتبر)
@@ -1028,6 +1030,16 @@ class Account:
     dead_strikes: int = 0                      # دفعاتِ پشت‌سرهمِ ریدایرکت به صفحهٔ ورود
     needs_cookies: bool = False                # کوکی منقضی شده؛ منتظر کوکی جدید
     cookies_expired_at: float = 0.0
+    pending: int = 0                           # درخواست‌هایی که به این اکانت اختصاص یافته‌اند و هنوز تمام نشده‌اند
+
+    @property
+    def load(self) -> int:
+        """بارِ اکانت: ۰ = کاملاً بیکار. lock گرفته‌شده (مثلاً keepalive) هم یعنی مشغول."""
+        return max(self.pending, 1 if self.lock.locked() else 0)
+
+    @property
+    def cooldown_path(self) -> str:
+        return os.path.join(LIVE_DIR, f"{self.spec.stem}.cooldown")
 
     @property
     def fp_path(self) -> str:
@@ -1049,18 +1061,61 @@ class Account:
         return max(0, int(self.disabled_until - time.monotonic()))
 
     def disable(self, reason: str, cooldown_s: int, detail: str) -> None:
-        self.disabled_until = time.monotonic() + cooldown_s
+        new_until = time.monotonic() + cooldown_s
+        if reason != "quota" and self.disabled_reason == "quota" and self.disabled_until > new_until:
+            # کنارگذاریِ سهمیه (چند ساعته) را خطای کوتاه‌ترِ دیگر (auth/page/...) کوتاه نکند
+            self.last_error = detail[:300]
+            log.warning("[%s] خطای %s نادیده‌ی cooldown سهمیه ماند — %s", self.id, reason, detail[:120])
+            return
+        self.disabled_until = new_until
         self.disabled_reason = reason
         self.last_error = detail[:300]
         log.warning(
             "[%s] غیرفعال شد (%s) برای %ds — %s", self.id, reason, cooldown_s, detail[:200]
         )
+        if reason == "quota":
+            self._save_cooldown(cooldown_s)
 
-    def enable(self) -> None:
+    def enable(self, force: bool = False) -> None:
+        # cooldown سهمیه فقط با گذر زمان (یا force=True دستی) تمام می‌شود، نه با ری‌اینیتِ اکانت
+        if not force and self.disabled_reason == "quota" and not self.is_enabled():
+            return
         if self.disabled_reason:
             log.info("[%s] دوباره فعال شد.", self.id)
+        if force and self.disabled_reason == "quota":
+            self._clear_cooldown()
         self.disabled_until = 0.0
         self.disabled_reason = ""
+
+    # --- ماندگاریِ cooldown سهمیه (تا ری‌استارت سرویس اکانتِ پر را دوباره وسط نیندازد) ---
+    def _save_cooldown(self, cooldown_s: int) -> None:
+        try:
+            with open(self.cooldown_path, "w", encoding="utf-8") as f:
+                f.write(str(int(time.time() + cooldown_s)))     # epoch؛ monotonic بعد از ری‌استارت بی‌معناست
+            _kv_push_file(self.cooldown_path)
+        except OSError as exc:
+            log.warning("[%s] ذخیره‌ی cooldown ناموفق: %s", self.id, exc)
+
+    def _clear_cooldown(self) -> None:
+        try:
+            with open(self.cooldown_path, "w", encoding="utf-8") as f:
+                f.write("0")
+            _kv_push_file(self.cooldown_path)
+        except OSError:
+            pass
+
+    def restore_cooldown(self) -> None:
+        """موقع بالاآمدن: اگر cooldown سهمیه هنوز تمام نشده، دوباره اعمال می‌شود."""
+        try:
+            until = float(_read_text(self.cooldown_path).strip() or 0)
+        except (OSError, ValueError):
+            return
+        remaining = int(until - time.time())
+        if remaining > 0 and remaining > self.disabled_for():
+            self.disabled_until = time.monotonic() + remaining
+            self.disabled_reason = "quota"
+            self.last_error = "quota (cooldown بعد از ری‌استارت بازیابی شد)"
+            log.warning("[%s] cooldown سهمیه بازیابی شد: %ds مانده.", self.id, remaining)
 
 
 class AppState:
@@ -1080,29 +1135,28 @@ class AppState:
 
     def pick(self, exclude: set[str]) -> Account | None:
         """
-        Round-Robin روی اکانت‌های فعال که هنوز امتحان نشده‌اند — با ترجیحِ اکانتِ آزاد:
-        اکانتی که lock آن گرفته شده (تولید/keepalive) رد می‌شود تا درخواست پشتِ اکانتِ
-        مشغول صف نبندد در حالی که اکانت‌های دیگر بیکارند. اگر همه مشغول بودند،
-        اولینِ فعال برگردانده می‌شود (صفِ کوتاه) — backpressure در _dispatch صبر می‌کند.
+        انتخاب اکانت (فقط انتخاب؛ رزرو در _acquire_account انجام می‌شود):
+          ۱) فقط اکانت‌های فعال (کنارگذاشته‌های سهمیه/auth حذف می‌شوند)
+          ۲) کم‌بارترین اکانت — بیکارِ کامل (load=0) همیشه اولویت دارد
+          ۳) بین اکانت‌های هم‌بار، Round-Robin از نقطهٔ _rr (درخواست‌های هم‌زمان پخش می‌شوند)
         """
         n = len(self.accounts)
-        busy: Account | None = None
-        busy_idx = -1
+        best: Account | None = None
+        best_idx = -1
+        best_load = 0
         for step in range(n):
             idx = (self._rr + step) % n
             acct = self.accounts[idx]
             if acct.id in exclude or not acct.is_enabled():
                 continue
-            if acct.lock.locked():
-                if busy is None:
-                    busy, busy_idx = acct, idx
-                continue
-            self._rr = (idx + 1) % n
-            return acct
-        if busy is not None:
-            self._rr = (busy_idx + 1) % n
-            return busy
-        return None
+            load = acct.load
+            if best is None or load < best_load:
+                best, best_idx, best_load = acct, idx, load
+                if load == 0:
+                    break
+        if best is not None:
+            self._rr = (best_idx + 1) % n
+        return best
 
 
 state = AppState()
@@ -1874,6 +1928,7 @@ def _attach_debug_listeners(acct: Account) -> None:
 
 
 async def _startup_account(acct: Account, browser: Browser) -> None:
+    acct.restore_cooldown()          # اگر قبل از ری‌استارت به سقف خورده بود، هنوز کنار بماند
     try:
         async with acct.lock:
             await _init_account(acct, browser)
@@ -2815,7 +2870,9 @@ _INFLIGHT_GENS: dict[str, float] = {}
 # ---------------------------------------------------------------------------
 SUBMIT_RPC_ID = "Z9cAtf"
 POLL_RPC_ID = "iFxMud"
-GEN_SETTLE_S = float(os.environ.get("FLOW_GEN_SETTLE_S", "5"))   # بعد از اولین عکس، برای بقیه صبر کن
+GEN_FAIL_GRACE_S = float(os.environ.get("FLOW_GEN_FAIL_GRACE_S", "12"))  # بعد از خروج از وضعیت «در حال ساخت» بدون عکس → شکست
+_RUNNING_STATUSES = {2, 6}   # 2=در حال ساخت، 6=صف/شروع (از لاگ‌ها)؛ هر وضعیت دیگرِ بدون عکس = پایان بدون نتیجه
+GEN_SETTLE_S = float(os.environ.get("FLOW_GEN_SETTLE_S", "1.5"))   # بعد از اولین عکس، برای بقیه صبر کن
 # Flow تازه عکس‌ها را از خودِ دامنهٔ flow.google.com/asb/<token> هم سرو می‌کند (علاوه بر lh3).
 _LH3_IMG_RE = re.compile(
     r"https://(?:lh3\.googleusercontent\.com|flow\.google\.com)/asb/[A-Za-z0-9_-]+"
@@ -2869,8 +2926,9 @@ async def _click_try_again(page: Page) -> bool:
     except Exception as exc:  # noqa: BLE001
         log.warning("[GEN-UI] کلیک روی «Try again» ناموفق: %s", str(exc)[:140])
         return False
-DOM_POLL_S = float(os.environ.get("FLOW_DOM_POLL_S", "2"))
-DOM_SETTLE_S = float(os.environ.get("FLOW_DOM_SETTLE_S", "8"))     # بعد از آخرین عکسِ جدید
+DOM_POLL_S = float(os.environ.get("FLOW_DOM_POLL_S", "0.5"))
+DOM_SETTLE_S = float(os.environ.get("FLOW_DOM_SETTLE_S", "2"))     # بعد از آخرین عکسِ جدید
+DOM_FASTPATH = os.environ.get("FLOW_DOM_FASTPATH", "1") != "0"   # عکس در DOM آمد → بدون انتظار poll بعدیِ RPC بده
 DOM_MAX_IMAGES = int(os.environ.get("FLOW_DOM_MAX_IMAGES", "4"))
 _DOM_IMG_JS = """() => {
   const out = [];
@@ -2966,10 +3024,12 @@ class _GenTracker:
         self.statuses: dict[str, int] = {}
         self.fut: "asyncio.Future[tuple[str, Any]]" = loop.create_future()
         self._settle: Optional[asyncio.TimerHandle] = None
+        self._fail_timer: Optional[asyncio.TimerHandle] = None
         self.wall_t0 = time.time()
         self.submit_t0 = self.wall_t0           # قبل از submit دوباره ست می‌شود
         self.loose = False                     # ids از iFxMud (نه Z9cAtf) آمده‌اند → همیشه با settle ببند
         self.agent_seen = False
+        self.expected = max(1, IMAGE_COUNT)       # تعداد عکسِ درخواستی؛ با رسیدنش فوراً تمام کن
         self.err_baseline = 0                  # تعداد خطای UIِ قدیمیِ روی صفحه قبل از submit
         self.ui_errors = 0                     # چند بار خطای تازهٔ UI دیدیم
         self.agent_bodies: list[str] = []      # ابتدای بدنهٔ پاسخ‌های flowCreationAgent (عیب‌یابی)
@@ -2997,12 +3057,14 @@ class _GenTracker:
             return
         self.dom_urls.extend(fresh)
         log.info("[%s] [GEN-UI] %d عکس جدید از %s (جمع=%d)", self.acct_id, len(fresh), src, len(self.dom_urls))
+        if len(self.dom_urls) >= self.expected and (not self.ids or DOM_FASTPATH):
+            return self._finish("ok", self.dom_urls[:DOM_MAX_IMAGES])      # همه آماده‌اند → همین الان
         if self._dom_settle is not None:
             self._dom_settle.cancel()
         self._dom_settle = self.loop.call_later(DOM_SETTLE_S, self._dom_ok)
 
     def _dom_ok(self) -> None:
-        if self.ids:            # مسیر RPC کار می‌کند؛ دخالت نکن
+        if self.ids and not DOM_FASTPATH:   # مسیر RPC کار می‌کند؛ دخالت نکن
             return
         if self.dom_urls:
             self._finish("ok", self.dom_urls[:DOM_MAX_IMAGES])
@@ -3017,7 +3079,7 @@ class _GenTracker:
                     await self._check_ui_error(page)
                     if self.fut.done():
                         return
-                if self.ids:
+                if self.ids and not DOM_FASTPATH:
                     continue
                 if "/project/" not in page.url:   # خانه = فقط thumbnail پروژه‌ها، نه عکس تولیدشده
                     continue
@@ -3092,6 +3154,8 @@ class _GenTracker:
             self._dom_settle.cancel()
         if self._settle is not None:
             self._settle.cancel()
+        if self._fail_timer is not None:
+            self._fail_timer.cancel()
         if not self.fut.done():
             self.fut.cancel()
 
@@ -3100,6 +3164,8 @@ class _GenTracker:
             self._settle.cancel()
         if self._dom_settle is not None:
             self._dom_settle.cancel()
+        if self._fail_timer is not None:
+            self._fail_timer.cancel()
         if not self.fut.done():
             self.fut.set_result((kind, payload))
 
@@ -3118,8 +3184,29 @@ class _GenTracker:
                 self.urls.setdefault(wf, url)
         if self.ids and not self.loose and all(i in self.urls for i in self.ids):
             self._ok()
+        elif len(self.urls) >= self.expected:
+            self._ok()
         elif self.urls and self._settle is None:
             self._settle = self.loop.call_later(GEN_SETTLE_S, self._ok)
+        elif not self.urls and self._fail_timer is None and any(
+            self.statuses.get(i) not in (None, *_RUNNING_STATUSES) for i in self.ids
+        ):
+            self._fail_timer = self.loop.call_later(GEN_FAIL_GRACE_S, self._check_failed)
+
+    def _check_failed(self) -> None:
+        """workflow از حالت «در حال ساخت» خارج شده ولی عکسی نیامده → منتظر timeout نمان."""
+        self._fail_timer = None
+        if self.fut.done() or self.urls or self.dom_urls:
+            return
+        bad = {i[:8]: self.statuses.get(i) for i in self.ids
+               if self.statuses.get(i) not in (None, *_RUNNING_STATUSES)}
+        if not bad:
+            return
+        log.warning("[%s] [GEN-UI] تولید بدون عکس تمام شد: %s", self.acct_id, bad)
+        self._finish("err", HTTPException(
+            status_code=422,
+            detail=f"Flow finished without an image (workflow status {bad}); most likely rejected by "
+                   f"Flow's content/safety filter or failed server-side. Not retried."))
 
     def on_response(self, resp: PlaywrightResponse) -> None:
         try:
@@ -5098,20 +5185,21 @@ def _all_unavailable(failures: list[tuple[str, str, str]]) -> HTTPException:
 
 async def _acquire_account(tried: set[str]) -> Account | None:
     """
-    اکانتِ آزاد را برمی‌دارد؛ اگر همهٔ فعال‌ها مشغول بود تا BUSY_WAIT_S برای آزاد شدنِ
-    یکی صبر می‌کند (backpressure — به‌جای انباشتِ بی‌سقف روی lock) و بعد مشغول‌ترینِ
-    باقی‌مانده را می‌دهد (صفِ کوتاه، حداقلِ harm).
+    بیکارترین اکانت را انتخاب و همان لحظه رزرو می‌کند (pending += 1؛ بدون await بین انتخاب و
+    رزرو، پس درخواست‌های هم‌زمان روی یک اکانت جمع نمی‌شوند و بین اکانت‌ها پخش می‌شوند).
+    اگر همهٔ فعال‌ها مشغول بودند تا BUSY_WAIT_S برای بیکار شدنِ یکی صبر می‌کند (backpressure)
+    و بعد کم‌بارترین را می‌دهد (صفِ کوتاه). آزادسازی: _dispatch → finally.
     """
     deadline = time.monotonic() + BUSY_WAIT_S
     while True:
-        acct = state.pick(tried)          # ترجیحِ آزاد (lock-aware)
+        acct = state.pick(tried)
         if acct is None:
             return None
-        if not acct.lock.locked():
-            return acct
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            log.warning("همهٔ اکانت‌ها مشغول‌اند؛ درخواست روی صفِ کوتاه می‌رود (%s).", acct.id)
+        if acct.load == 0 or remaining <= 0:
+            if acct.load:
+                log.warning("همهٔ اکانت‌ها مشغول‌اند؛ درخواست روی صفِ کوتاه می‌رود (%s).", acct.id)
+            acct.pending += 1
             return acct
         await asyncio.sleep(min(0.5, remaining))
 
@@ -5131,6 +5219,8 @@ async def _dispatch(req: Any, pipeline: Any) -> dict[str, Any]:
             acct.disable(exc.reason, exc.cooldown_s, str(exc))
             failures.append((acct.id, exc.reason, str(exc)))
             log.warning("[%s] failover → اکانت بعدی (%s)", acct.id, exc.reason)
+        finally:
+            acct.pending = max(0, acct.pending - 1)      # آزادسازیِ رزرو (حتی با خطا/کنسل)
 
 
 @app.post(
@@ -5380,6 +5470,7 @@ async def health(request: Request) -> dict[str, Any]:
                 "enabled": acct.is_enabled(),
                 "disabled_reason": acct.disabled_reason or None,
                 "disabled_for_s": acct.disabled_for(),
+                "pending": acct.pending,
                 "page_ready": page_ok,
                 "page_url": page.url if (page_ok and page is not None) else None,
                 "project_id": acct.project_id,
@@ -5451,6 +5542,14 @@ async def _reload_one(acct: Account) -> dict[str, Any]:
             return {"account_id": acct.id, "status": "error", "detail": str(exc)}
         except Exception as exc:
             return {"account_id": acct.id, "status": "error", "detail": f"خطا در reload: {exc}"}
+
+
+@app.post("/enable", summary="لغو دستی cooldown و برگرداندن اکانت به استخر (یک اکانت یا همه)", dependencies=[Depends(_require_token)])
+async def enable_accounts(account_id: Optional[str] = None) -> dict[str, Any]:
+    targets = _select_accounts(account_id)
+    for a in targets:
+        a.enable(force=True)
+    return {"enabled": [a.id for a in targets]}
 
 
 @app.post("/rotate", summary="چرخش دستی پروژه (یک اکانت یا همه)", dependencies=[Depends(_require_token)])
