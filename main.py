@@ -5404,7 +5404,8 @@ async def generate_async_result(job_id: str) -> dict[str, Any]:
         return {"status": "pending", "elapsed_s": round(time.monotonic() - job["created"], 1),
                 "steps": _jsteps_view(job)}
     if st == "success":
-        return dict(job["result"])
+        # نتیجهٔ ادیت خودش status="ok" دارد؛ کلاینت فقط "success" را می‌شناسد ← وضعیتِ job همیشه روی نتیجه می‌نشیند
+        return {**job["result"], "status": "success"}
     return {"status": "error", "http_status": job.get("http_status", 500), "detail": job.get("detail", "")}
 
 
