@@ -3867,7 +3867,8 @@ EDIT_MODE = os.environ.get("FLOW_EDIT_MODE", "editor").strip().lower()
 EDIT_RPC_ID = "Z9cAtf"
 POLL_RPC_ID = "iFxMud"
 EDIT_MODEL = os.environ.get("FLOW_EDIT_MODEL", "BELUGA_THINKING_MED")
-EDIT_POLL_TIMEOUT_S = float(os.environ.get("FLOW_EDIT_POLL_TIMEOUT_S", "150"))
+EDIT_POLL_TIMEOUT_S = float(os.environ.get("FLOW_EDIT_POLL_TIMEOUT_S", "240"))   # مدل thinking گاهی >150s طول می‌کشد
+EDIT_FAIL_GRACE_S = float(os.environ.get("FLOW_EDIT_FAIL_GRACE_S", "12"))      # خروج از وضعیت «در حال ساخت» بدون عکس → شکست سریع
 EDIT_POLL_INTERVAL_S = float(os.environ.get("FLOW_EDIT_POLL_INTERVAL_S", "3"))
 _EDIT_HEADERS = {"x-goog-ext-353267353-jspb": "[null,null,null,376094]"}   # در کپچرِ Z9cAtf/as29s هست
 
@@ -3942,6 +3943,9 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
     deadline = time.monotonic() + EDIT_POLL_TIMEOUT_S
     urls: list[str] = []
     polls = 0
+    praw = ""
+    last_status: Optional[int] = None
+    left_running_at: Optional[float] = None   # لحظه‌ای که وضعیت از «در حال ساخت» خارج شد
     while time.monotonic() < deadline:
         await asyncio.sleep(EDIT_POLL_INTERVAL_S)
         polls += 1
@@ -3955,12 +3959,42 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
             raise _QuotaError(f"edit-poll: پاسخ سهمیه: {_short(praw, 150)}")
         if SAFETY_RE.search(praw):
             raise HTTPException(status_code=422, detail=f"ادیت مسدود شد (safety): {_short(praw, 160)}")
+
+        # وضعیت آیتم خودمان (item[5][8][0]): 2/6 = در حال ساخت، 3 = تمام؛ غیر از این‌ها بدون عکس = شکست
+        status: Optional[int] = None
+        with suppress(Exception):
+            for it in _gen_items(_parse_batch_rpc(praw, POLL_RPC_ID)):
+                if it[0] == gen_id:
+                    status = _item_status(it)
+                    break
+        if status != last_status:
+            log.info("[%s] [EDIT] وضعیت ادیت %s: %s → %s (poll %d) raw=%s",
+                     acct.id, gen_id[:8], last_status, status, polls, _short(praw, 900))
+            last_status = status
+        if status is not None and status not in _RUNNING_STATUSES:
+            if left_running_at is None:
+                left_running_at = time.monotonic()
+            elif time.monotonic() - left_running_at >= EDIT_FAIL_GRACE_S:
+                log.warning("[%s] [EDIT] ادیت بدون عکس تمام شد (status=%s). پاسخ خام: %s",
+                             acct.id, status, _short(praw, 1500))
+                raise HTTPException(
+                    status_code=422,
+                    detail=(f"Flow ادیت را بدون عکس تمام کرد (status={status}). "
+                            f"معمولاً یعنی فیلتر محتوا/کپی‌رایت (مثلاً کاراکتر برند‌دار مثل Minion) یا خطای سمت Flow. "
+                            f"(gen_id={gen_id})"),
+                )
+        else:
+            left_running_at = None
         if polls % 5 == 0:
-            log.info("[%s] [EDIT] هنوز در حال ساخت… (poll %d، %.0fs)", acct.id, polls,
-                     EDIT_POLL_TIMEOUT_S - (deadline - time.monotonic()))
+            log.info("[%s] [EDIT] هنوز در حال ساخت… (poll %d، %.0fs، status=%s)", acct.id, polls,
+                     EDIT_POLL_TIMEOUT_S - (deadline - time.monotonic()), status)
     if not urls:
-        log.warning("[%s] [EDIT] پول بعد از %d بار نتیجه نداد. آخرین پاسخ: %s", acct.id, polls, _short(praw, 300))
-        raise HTTPException(status_code=504, detail=f"ادیت در {EDIT_POLL_TIMEOUT_S:.0f}s آماده نشد (gen_id={gen_id}).")
+        log.warning("[%s] [EDIT] پول بعد از %d بار نتیجه نداد (status=%s). آخرین پاسخ: %s",
+                    acct.id, polls, last_status, _short(praw, 1500))
+        raise HTTPException(
+            status_code=504,
+            detail=f"ادیت در {EDIT_POLL_TIMEOUT_S:.0f}s آماده نشد (status={last_status}, gen_id={gen_id}).",
+        )
 
     _jstep("result", "دریافت و بررسی نتیجه")
     log.info("[%s] [EDIT] ✅ %d تصویر پس از %d پول: %s", acct.id, len(urls), polls, urls[0][:80])
