@@ -633,13 +633,13 @@ async def _kv_init() -> None:
         log.warning("[KV] DATABASE_URL هست ولی پکیج asyncpg نصب نیست (pip install asyncpg). KV غیرفعال ماند.")
         return
     last_exc: Exception | None = None
-    for attempt in range(1, 4):   # Neon بعد از بیکاری دیر بیدار می‌شود؛ چند تلاش
+    for attempt in range(1, 3):   # حداکثر دو تلاش کوتاه تا بوت پشت Postgres کند قفل نشود
         try:
             # statement_cache_size=0 → سازگار با pgbouncer/pooler نئون؛ max_inactive کوتاه → اتصال مرده نگه نمی‌دارد
             _KV_POOL = await asyncpg.create_pool(
                 _kv_clean_dsn(DATABASE_URL), min_size=1, max_size=3,
-                statement_cache_size=0, command_timeout=30,
-                max_inactive_connection_lifetime=60, timeout=30,
+                statement_cache_size=0, command_timeout=10,
+                max_inactive_connection_lifetime=60, timeout=10,
             )
             async with _KV_POOL.acquire() as conn:
                 await conn.execute(_KV_TABLE_SQL)
@@ -651,7 +651,7 @@ async def _kv_init() -> None:
                 with suppress(Exception):
                     await _KV_POOL.close()
             _KV_POOL = None
-            log.warning("[KV] تلاش %d/3 برای اتصال به DATABASE_URL ناموفق: %s", attempt, exc)
+            log.warning("[KV] تلاش %d/2 برای اتصال به DATABASE_URL ناموفق: %s", attempt, exc)
             await asyncio.sleep(2.0 * attempt)
     log.error("[KV] ⚠️ اتصال به DATABASE_URL ناموفق ماند: %s — فقط فایل محلی استفاده می‌شود؛ "
               "با ری‌استارت/دیپلوی کوکی‌های چرخیده می‌پرند!", last_exc)
@@ -1897,9 +1897,7 @@ async def _init_account(acct: Account, browser: Browser) -> None:
     await _open_session(acct)
     with suppress(Exception):
         await _ensure_image_count(acct.page, acct.id)   # یک‌بار موقع بالاآمدن: روی عدد ثابت
-    # بوت اول: کوکی‌های تازه‌شده (ممکن است گوگل هنگام ناوبری اول چرخانده باشد) ذخیره شود
-    with suppress(Exception):
-        await _rotate_google_cookies(acct)
+    # چرخش فعال کوکی عمداً در بوت انجام نمی‌شود؛ _keepalive_loop آن را بعداً انجام می‌دهد.
     acct.enable()
     acct.needs_cookies = False
     acct.dead_strikes = 0
@@ -4950,31 +4948,39 @@ def _start_archive_bot() -> Any:
 # Lifespan
 # ---------------------------------------------------------------------------
 
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    log.info("⚙️  در حال راه‌اندازی مرورگر Playwright...")
-    archive_bot = _start_archive_bot()
+_BOOT_READY = asyncio.Event()
+_BOOT_STATE = "starting"
+_BOOT_TASK: "asyncio.Task[None] | None" = None
+_PW: Any | None = None
+_ARCHIVE_BOT: Any | None = None
 
-    await _kv_init()
-    await _kv_hydrate_live_dir()
 
-    specs = discover_accounts()
-    if not specs:
-        raise RuntimeError(
-            f"هیچ فایل کوکی (cookies*.json) در {COOKIES_DIR} و هیچ COOKIES_JSON پیدا نشد."
-        )
-    _storage_boot_check()
-    state.accounts = [
-        Account(id=f"account_{i}", spec=spec, index=i - 1)
-        for i, spec in enumerate(specs, start=1)
-    ]
-    for acct in state.accounts:
-        log.info("اکانت %s ← stem=%s", acct.id, acct.spec.stem)
+async def _boot_task() -> None:
+    """راه‌اندازی سنگین سرویس؛ lifespan منتظر این مراحل نمی‌ماند."""
+    global _BOOT_STATE, _PW, _ARCHIVE_BOT
+    try:
+        log.info("⚙️  راه‌اندازی سرویس در پس‌زمینه آغاز شد.")
+        _ARCHIVE_BOT = _start_archive_bot()
+        await _kv_init()
+        await _kv_hydrate_live_dir()
 
-    log.info("⚙️  sw_raster=%s stealth=%s new_headless=%s gen_mode=%s", SW_RASTER_ON, STEALTH_ON, NEW_HEADLESS, GEN_MODE)
-    async with async_playwright() as pw:
+        specs = discover_accounts()
+        if not specs:
+            raise RuntimeError(
+                f"هیچ فایل کوکی (cookies*.json) در {COOKIES_DIR} و هیچ COOKIES_JSON پیدا نشد."
+            )
+        _storage_boot_check()
+        state.accounts = [
+            Account(id=f"account_{i}", spec=spec, index=i - 1)
+            for i, spec in enumerate(specs, start=1)
+        ]
+        for acct in state.accounts:
+            log.info("اکانت %s ← stem=%s", acct.id, acct.spec.stem)
+
+        log.info("⚙️  sw_raster=%s stealth=%s new_headless=%s gen_mode=%s", SW_RASTER_ON, STEALTH_ON, NEW_HEADLESS, GEN_MODE)
+        _PW = await async_playwright().start()
         state.browser = await _launch_chromium(
-            pw,
+            _PW,
             headless=True,
             **({"channel": "chromium"} if NEW_HEADLESS else {}),
             args=[
@@ -4996,49 +5002,79 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "--mute-audio",
             ],
         )
+        await asyncio.gather(
+            *(_startup_account(a, state.browser) for a in state.accounts)
+        )
 
-        try:
-            await asyncio.gather(
-                *(_startup_account(a, state.browser) for a in state.accounts)
+        n = len(state.accounts)
+        for acct in state.accounts:
+            # استگر: keepalive اکانت‌ها هم‌زمان نخورد
+            delay = KEEPALIVE_INTERVAL_S * (acct.index + 1) / n
+            if not acct.is_enabled():
+                delay = min(delay, 45.0)   # init ناموفق → ~۴۵ثانیه بعد دوباره امتحان کن
+            acct.keepalive_task = asyncio.create_task(_keepalive_loop(acct, delay))
+            # برداشتِ ۳۰ثانیه‌ای کوکی‌ها (استگر جدا تا با keepalive تصادفی قفل نخورد)
+            acct.cookie_harvest_task = asyncio.create_task(
+                _cookie_harvest_loop(acct, COOKIE_SYNC_INTERVAL_S * (acct.index + 1) / n)
             )
 
-            n = len(state.accounts)
-            for acct in state.accounts:
-                # استگر: keepalive اکانت‌ها هم‌زمان نخورد
-                delay = KEEPALIVE_INTERVAL_S * (acct.index + 1) / n
-                if not acct.is_enabled():
-                    delay = min(delay, 45.0)   # init ناموفق → ~۴۵ثانیه بعد دوباره امتحان کن
-                acct.keepalive_task = asyncio.create_task(_keepalive_loop(acct, delay))
-                # برداشتِ ۳۰ثانیه‌ای کوکی‌ها (استگر جدا تا با keepalive تصادفی قفل نخورد)
-                acct.cookie_harvest_task = asyncio.create_task(
-                    _cookie_harvest_loop(acct, COOKIE_SYNC_INTERVAL_S * (acct.index + 1) / n)
-                )
+        _BOOT_STATE = "ready"
+        usable = sum(1 for a in state.accounts if a.is_enabled())
+        log.info("🚀 سرویس آماده است — %d/%d اکانت فعال.", usable, n)
+        if FLOW_API_TOKEN:
+            log.info("🔒 توکن X-Flow-Token فعال است.")
+    except asyncio.CancelledError:
+        log.info("راه‌اندازی پس‌زمینه هنگام خاموش‌شدن لغو شد.")
+        raise
+    except Exception as exc:
+        _BOOT_STATE = "error"
+        log.exception("راه‌اندازی پس‌زمینه ناموفق شد: %s", exc)
+    finally:
+        _BOOT_READY.set()
 
-            usable = sum(1 for a in state.accounts if a.is_enabled())
-            log.info("🚀 سرویس آماده است — %d/%d اکانت فعال.", usable, n)
-            if FLOW_API_TOKEN:
-                log.info("🔒 توکن X-Flow-Token فعال است.")
-            yield
-        finally:
-            log.info("در حال خاموش کردن...")
-            if archive_bot is not None:
-                with suppress(Exception):
-                    archive_bot.stop_polling()
-            tasks = [a.keepalive_task for a in state.accounts if a.keepalive_task]
-            tasks += [a.cookie_harvest_task for a in state.accounts if a.cookie_harvest_task]
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
-                with suppress(asyncio.CancelledError, Exception):
-                    await task
-            for acct in state.accounts:
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    global _BOOT_STATE, _BOOT_TASK, _PW, _ARCHIVE_BOT
+    _BOOT_STATE = "starting"
+    _BOOT_READY.clear()
+    state.accounts = []
+    state.browser = None
+    _BOOT_TASK = asyncio.create_task(_boot_task(), name="flow-service-boot")
+    try:
+        yield
+    finally:
+        log.info("در حال خاموش کردن...")
+        if _ARCHIVE_BOT is not None:
+            with suppress(Exception):
+                _ARCHIVE_BOT.stop_polling()
+            _ARCHIVE_BOT = None
+        if _BOOT_TASK is not None and not _BOOT_TASK.done():
+            _BOOT_TASK.cancel()
+        if _BOOT_TASK is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await _BOOT_TASK
+            _BOOT_TASK = None
+        tasks = [a.keepalive_task for a in state.accounts if a.keepalive_task]
+        tasks += [a.cookie_harvest_task for a in state.accounts if a.cookie_harvest_task]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        for acct in state.accounts:
+            with suppress(Exception):
                 await _teardown_account(acct)
-            if state.browser:
-                with suppress(Exception):
-                    await state.browser.close()
-                state.browser = None
-            await _kv_close()
-            log.info("مرورگر بسته شد.")
+        if state.browser is not None:
+            with suppress(Exception):
+                await state.browser.close()
+            state.browser = None
+        if _PW is not None:
+            with suppress(Exception):
+                await _PW.stop()
+            _PW = None
+        await _kv_close()
+        log.info("مرورگر، Playwright و KV بسته شدند.")
 
 
 # ---------------------------------------------------------------------------
@@ -5286,6 +5322,12 @@ async def _acquire_account(tried: set[str]) -> Account | None:
     و بعد کم‌بارترین را می‌دهد (صفِ کوتاه). آزادسازی: _dispatch → finally.
     """
     deadline = time.monotonic() + BUSY_WAIT_S
+    if not _BOOT_READY.is_set():
+        _jstep("boot", "در حال بیدار کردن سرویس و مرورگر Flow...")
+        try:
+            await asyncio.wait_for(_BOOT_READY.wait(), timeout=BUSY_WAIT_S)
+        except asyncio.TimeoutError:
+            log.warning("انتظار برای آماده شدن سرویس بعد از %.1f ثانیه تمام شد.", BUSY_WAIT_S)
     if not tried:
         _jstep("queue", "گرفتن اکانت آزاد از استخر")
     while True:
@@ -5623,6 +5665,7 @@ async def health(request: Request) -> dict[str, Any]:
 
     base = {
         "status": overall,
+        "boot_state": _BOOT_STATE,
         "browser_connected": browser_ok,
         "accounts_total": len(accounts),
         "accounts_usable": usable,
