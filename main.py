@@ -1029,6 +1029,8 @@ class Account:
     last_error: str = ""
     keepalive_task: "asyncio.Task[None] | None" = None
     dead_strikes: int = 0                      # دفعاتِ پشت‌سرهمِ ریدایرکت به صفحهٔ ورود
+    known_urls: set = field(default_factory=set)   # آدرسِ همهٔ عکس‌هایی که قبلاً روی صفحه/پاسخ‌های این اکانت دیده شده‌اند
+    late_task: "asyncio.Task[None] | None" = None   # ساختِ قبلیِ همین اکانت که تایم‌اوت خورده و هنوز در پس‌زمینه است
     needs_cookies: bool = False                # کوکی منقضی شده؛ منتظر کوکی جدید
     cookies_expired_at: float = 0.0
     pending: int = 0                           # درخواست‌هایی که به این اکانت اختصاص یافته‌اند و هنوز تمام نشده‌اند
@@ -2982,6 +2984,92 @@ _DOM_IMG_JS = """() => {
 }"""
 
 
+# ---------------------------------------------------------------------------
+# «عکسِ تازه، نه عکسِ قبلی»
+# مسیرِ DOM/ایجنت آیدیِ تولید ندارد و فقط «آدرسِ تازه روی صفحه» را می‌بیند؛ عکسِ قدیمی که دیرتر لود شود، یا آدرسش (توکنِ asb)
+# عوض شود، یا در تاریخچهٔ چتِ ایجنت بیاید، قبلاً به‌جای نتیجه تحویل می‌شد. حالا هر نامزدِ این مسیر دانلود و با اثرِ انگشتِ
+# عکس‌های تحویل‌شده (فایلِ seen_images.json در LIVE_DIR) مقایسه می‌شود؛ تکراری ⇒ نادیده، و انتظار برای عکسِ واقعی ادامه دارد.
+# ---------------------------------------------------------------------------
+FRESH_CHECK_ON = os.environ.get("FLOW_FRESH_CHECK", "1").strip() != "0"
+MIN_GEN_S = float(os.environ.get("FLOW_MIN_GEN_S", "2.5"))            # عکسی که زودتر از این بعد از submit دیده شود، از قبل بوده
+RPC_PREFER_S = float(os.environ.get("FLOW_RPC_PREFER_S", "8"))        # آیدیِ تولید داریم ⇒ این‌قدر برای نتیجهٔ قطعیِ RPC صبر کن
+PENDING_WAIT_S = float(os.environ.get("FLOW_PENDING_WAIT_S", "30"))   # صبر برای ساختِ عقب‌افتادهٔ همین اکانت
+SEEN_IMAGES_FILE = os.path.join(LIVE_DIR, "seen_images.json")
+SEEN_IMAGES_MAX = 300
+_SEEN_IMAGES: list[str] = []
+_SEEN_LOADED = False
+_FETCHED: "OrderedDict[str, tuple[bytes, str]]" = OrderedDict()       # عکسِ دانلودشده برای مقایسه؛ پروکسی دوباره دانلود نمی‌کند
+
+
+def _img_fp(data: bytes) -> str:
+    """«sha16:dhash256» — بایت‌ها + ظاهر (همان عکس با اندازه/فشرده‌سازیِ دیگر هم شناخته می‌شود)."""
+    sha = hashlib.sha256(data).hexdigest()[:16]
+    try:
+        from io import BytesIO
+        from PIL import Image as _PILImage
+        with _PILImage.open(BytesIO(data)) as im:
+            px = im.convert("L").resize((17, 16), _PILImage.BILINEAR).tobytes()
+        bits = 0
+        for y in range(16):
+            for x in range(16):
+                bits = (bits << 1) | (1 if px[y * 17 + x] > px[y * 17 + x + 1] else 0)
+        return f"{sha}:{bits:064x}"
+    except Exception:  # noqa: BLE001 — بدون Pillow فقط مقایسهٔ بایت‌ها
+        return sha + ":"
+
+
+def _seen_load() -> None:
+    global _SEEN_LOADED
+    if _SEEN_LOADED:
+        return
+    _SEEN_LOADED = True
+    with suppress(Exception):
+        with open(SEEN_IMAGES_FILE, encoding="utf-8") as fh:
+            old = json.load(fh)
+        if isinstance(old, list):
+            _SEEN_IMAGES[:0] = [x for x in old if isinstance(x, str)][-SEEN_IMAGES_MAX:]
+
+
+def _seen_has(fp: str) -> bool:
+    _seen_load()
+    sha, _, dh = fp.partition(":")
+    val = int(dh, 16) if dh else 0
+    for x in _SEEN_IMAGES:
+        s2, _, d2 = x.partition(":")
+        if s2 == sha or (val and d2 and bin(val ^ int(d2, 16)).count("1") <= 4):
+            return True
+    return False
+
+
+def _seen_add(fp: str) -> None:
+    _seen_load()
+    if fp in _SEEN_IMAGES:
+        return
+    _SEEN_IMAGES.append(fp)
+    del _SEEN_IMAGES[:-SEEN_IMAGES_MAX]
+    try:
+        tmp = SEEN_IMAGES_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_SEEN_IMAGES, fh)
+        os.replace(tmp, SEEN_IMAGES_FILE)
+        _kv_push_file(SEEN_IMAGES_FILE)
+    except OSError as exc:
+        log.warning("[FRESH] ذخیرهٔ seen_images ناموفق: %s", exc)
+
+
+async def _stable_dom_baseline(page: Page) -> set[str]:
+    """همهٔ عکس‌های فعلیِ صفحه؛ تا وقتی لودِ عکس‌های قدیمی تمام شود (۳ خوانشِ یکسان، حداکثر ۵ ثانیه) صبر می‌کند."""
+    base: set[str] = set()
+    same, end = 0, time.monotonic() + 5.0
+    while True:
+        cur = set(await _dom_image_urls(page))
+        same = same + 1 if cur <= base else 0
+        base |= cur
+        if same >= 2 or time.monotonic() >= end:
+            return base
+        await asyncio.sleep(0.4)
+
+
 _LAST_GEN_DIAG: dict[str, dict[str, Any]] = {}   # آخرین تایم‌اوت هر اکانت → در /debug/info (و پیوی ادمین ربات)
 
 _IMG_PROBE_JS = """() => [...document.querySelectorAll('img')]
@@ -3078,12 +3166,28 @@ class _GenTracker:
         self.dom_urls: list[str] = []
         self._dom_task: Optional["asyncio.Task[None]"] = None
         self._dom_settle: Optional[asyncio.TimerHandle] = None
+        self.acct: Optional[Account] = None        # برای دانلود و مقایسهٔ نامزدها
+        self.submitted_at: Optional[float] = None  # monotonic؛ None = هنوز submit نشده
+        self.stale_urls = 0                        # چند عکسِ قدیمی نادیده گرفته شد
+        self._verify_task: Optional["asyncio.Task[None]"] = None
+
+    def mark_submitted(self) -> None:
+        self.submitted_at = time.monotonic()
+
+    def _too_early(self) -> bool:
+        """قبل از submit یا بلافاصله بعدش: هر عکسی که الان دیده شود از قبل وجود داشته است."""
+        return self.submitted_at is None or time.monotonic() - self.submitted_at < MIN_GEN_S
+
+    def _ignore(self, urls: Any) -> None:
+        self.dom_baseline.update(urls)
+        if self.acct is not None:
+            self.acct.known_urls.update(urls)
 
     def summary(self) -> str:
         return (
             f"submitted={bool(self.ids)} ids={len(self.ids)} done={len(self.urls)} "
             f"statuses={self.statuses} agent={self.agent_seen} dom_new={len(self.dom_urls)} "
-            f"ui_err={self.ui_errors}"
+            f"ui_err={self.ui_errors} stale={self.stale_urls}"
         )
 
     # --- fallback مبتنی بر DOM / ایجنت ------------------------------------------
@@ -3095,19 +3199,60 @@ class _GenTracker:
         fresh = [u for u in urls if u not in self.dom_baseline and u not in self.dom_urls]
         if not fresh or self.fut.done():
             return
+        if FRESH_CHECK_ON and self._too_early():
+            self.stale_urls += len(fresh)
+            log.info("[%s] [GEN-UI] %d عکس که از قبل بوده (%s) نادیده گرفته شد", self.acct_id, len(fresh), src)
+            return self._ignore(fresh)
         self.dom_urls.extend(fresh)
         log.info("[%s] [GEN-UI] %d عکس جدید از %s (جمع=%d)", self.acct_id, len(fresh), src, len(self.dom_urls))
-        if len(self.dom_urls) >= self.expected and (not self.ids or DOM_FASTPATH):
-            return self._finish("ok", self.dom_urls[:DOM_MAX_IMAGES])      # همه آماده‌اند → همین الان
+        if len(self.dom_urls) >= self.expected and not self.ids:
+            return self._dom_ok()                       # همه آماده‌اند → همین الان (بعد از بررسیِ تازگی)
         if self._dom_settle is not None:
             self._dom_settle.cancel()
-        self._dom_settle = self.loop.call_later(DOM_SETTLE_S, self._dom_ok)
+        # آیدیِ تولید داریم ⇒ نتیجهٔ RPC قطعی است (مالِ همین درخواست)؛ DOM فقط اگر RPC دیر کرد
+        self._dom_settle = self.loop.call_later(RPC_PREFER_S if self.ids else DOM_SETTLE_S, self._dom_ok)
 
     def _dom_ok(self) -> None:
         if self.ids and not DOM_FASTPATH:   # مسیر RPC کار می‌کند؛ دخالت نکن
             return
-        if self.dom_urls:
-            self._finish("ok", self.dom_urls[:DOM_MAX_IMAGES])
+        if not self.dom_urls or self.fut.done():
+            return
+        if not FRESH_CHECK_ON or self.acct is None:
+            return self._finish("ok", self.dom_urls[:DOM_MAX_IMAGES])
+        if self._verify_task is None or self._verify_task.done():
+            self._verify_task = self.loop.create_task(self._verify_dom())
+
+    async def _verify_dom(self) -> None:
+        """نامزدهای DOM/ایجنت را دانلود و با عکس‌های قبلی مقایسه می‌کند؛ فقط عکسِ واقعاً تازه تحویل می‌شود."""
+        good: list[str] = []
+        checked: set[str] = set()
+        while not self.fut.done():
+            todo = [u for u in self.dom_urls if u not in checked]
+            if not todo:
+                break
+            for u in todo:
+                checked.add(u)
+                try:
+                    data, ctype = await _fetch_image_bytes(self.acct, u)  # type: ignore[arg-type]
+                    old = _seen_has(await asyncio.to_thread(_img_fp, data))
+                except Exception as exc:  # noqa: BLE001 — دانلود نشد: مثل قبل نامزد می‌ماند (پروکسی دوباره امتحان می‌کند)
+                    log.info("[%s] [FRESH] بررسیِ عکس نشد: %s", self.acct_id, str(exc)[:100])
+                    good.append(u)
+                    continue
+                if old:
+                    self.stale_urls += 1
+                    log.warning("[%s] [FRESH] عکسِ قبلی به‌جای نتیجه دیده شد → نادیده، ادامهٔ انتظار (%s)", self.acct_id, u[-24:])
+                    self._ignore([u])
+                    self.dom_urls = [x for x in self.dom_urls if x != u]
+                    continue
+                _FETCHED[u] = (data, ctype)
+                while len(_FETCHED) > 6:
+                    _FETCHED.popitem(last=False)
+                good.append(u)
+            if len(good) >= self.expected:
+                break
+        if good and not self.fut.done():
+            self._finish("ok", good[:DOM_MAX_IMAGES])
 
     async def _dom_watch(self, page: Page) -> None:
         try:
@@ -3182,7 +3327,7 @@ class _GenTracker:
         ts = _item_ts(item)
         if self.prompt_norm in " ".join(" ".join(t.split()) for t in _walk_strings(item)):
             if ts is not None:
-                return ts >= self.wall_t0 - 60
+                return ts >= self.submit_t0 - 5     # همین متن اگر یک دقیقه پیش هم ساخته شده، آن عکسِ قبلی است
             return _item_status(item) == 2      # زمان نامعلوم: فقط «در حال ساخت» قطعاً تازه است
         # ایجنت چت پرامپت را بازنویسی می‌کند → متن ما در آیتم نیست. فقط با زمانِ ساخت (بعد از submit) تطبیق بده.
         return ts is not None and ts >= self.submit_t0 - 5
@@ -3190,6 +3335,8 @@ class _GenTracker:
     def close(self) -> None:
         if self._dom_task is not None:
             self._dom_task.cancel()
+        if self._verify_task is not None and not self._verify_task.done():
+            self._verify_task.cancel()
         if self._dom_settle is not None:
             self._dom_settle.cancel()
         if self._settle is not None:
@@ -3326,6 +3473,20 @@ class _GenTracker:
             self._absorb(mine)
 
 
+def _late_key(req: Any) -> str:
+    """پرامپت + نسبت: نتیجهٔ دیرهنگامِ یک اندازه به درخواستِ اندازهٔ دیگر داده نشود."""
+    return f"{' '.join((req.prompt or '').split())}\x00{(req.aspect or '').strip().lower()}\x00{req.aspect_ratio}"
+
+
+def _late_take(key: str) -> dict | None:
+    """نتیجهٔ دیرهنگام فقط «یک بار» تحویل داده می‌شود؛ درخواستِ بعدی با همان متن یعنی عکسِ تازه."""
+    hit = _late_get(key)
+    if hit is None:
+        return None
+    _LATE_RESULTS.pop(key, None)
+    return dict(hit)
+
+
 def _late_get(prompt_norm: str) -> dict | None:
     hit = _LATE_RESULTS.get(prompt_norm)
     if not hit:
@@ -3339,6 +3500,7 @@ def _late_get(prompt_norm: str) -> dict | None:
 
 def _watch_late_generation(acct: Account, page: Page, fut: "asyncio.Future[PlaywrightResponse]",
                            prompt_norm: str, listener, tracker: "_GenTracker | None" = None) -> None:
+    # prompt_norm اینجا کلیدِ _late_key است (پرامپت + نسبت)
     """پس از 504: listenerها را نگه می‌دارد و تا LATE_RESULT_WAIT_S منتظر نتیجه می‌ماند."""
     _PENDING_GENS[prompt_norm] = time.monotonic()
 
@@ -3385,7 +3547,31 @@ def _watch_late_generation(acct: Account, page: Page, fut: "asyncio.Future[Playw
         finally:
             _cleanup()
 
-    asyncio.get_running_loop().create_task(_w())
+    acct.late_task = asyncio.get_running_loop().create_task(_w())
+
+
+async def _settle_previous(acct: Account) -> None:
+    """ساختِ قبلیِ همین اکانت که تایم‌اوت خورده: عکسش وسطِ این درخواست روی صفحه می‌آید و به نفرِ اشتباه می‌رسید.
+    کمی صبر می‌کنیم تا تمام شود؛ نشد ⇒ رهایش می‌کنیم و با پروژهٔ تازه (صفحهٔ خالی) ادامه می‌دهیم."""
+    task = acct.late_task
+    if task is None or task.done():
+        acct.late_task = None
+        return
+    _jstep("queue", "منتظر تمام‌شدنِ ساختِ قبلی")
+    await asyncio.wait({task}, timeout=PENDING_WAIT_S)
+    acct.late_task = None
+    if task.done():
+        return
+    log.warning("[%s] [GEN-UI] ساختِ قبلی هنوز تمام نشده → کنار گذاشته شد، پروژهٔ تازه", acct.id)
+    task.cancel()
+    with suppress(asyncio.CancelledError, Exception):
+        await task
+    try:
+        await _rotate_project(acct, "previous generation still running")
+    except _AccountUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 — چرخش نشد: بررسیِ تازگی هنوز جلوی عکسِ تکراری را می‌گیرد
+        log.warning("[%s] [GEN-UI] چرخشِ پروژه نشد: %s", acct.id, exc)
 
 
 async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
@@ -3401,6 +3587,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
 
     prompt = req.prompt.strip()
     prompt_norm = " ".join(prompt.split())
+    late_key = _late_key(req)
     warnings: list[str] = []
     if req.seed is not None:
         warnings.append("seed is ignored in ui mode (FLOW_GEN_MODE=rpc honors it)")
@@ -3410,19 +3597,19 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     log.info("[%s] [GEN-UI] prompt=%.60s", acct.id, prompt)
 
     # نتیجهٔ دیرهنگامِ همین پرامپت؟ مستقیم برگردان (سهمیه قبلاً سوخته و عکس آماده است)
-    cached = _late_get(prompt_norm)
+    cached = _late_take(late_key)
     if cached:
         log.info("[%s] [GEN-UI] نتیجهٔ دیرهنگام از کش برگردانده شد.", acct.id)
         cached["warnings"] = warnings
         return cached
 
     # همان پرامپت همین الان در حال تولید است؟ (تکرار هم‌زمان بعد از 504) → منتظرش بمان
-    pend_ts = _PENDING_GENS.get(prompt_norm)
+    pend_ts = _PENDING_GENS.get(late_key)
     if pend_ts and time.monotonic() - pend_ts < LATE_RESULT_WAIT_S:
         deadline = time.monotonic() + max(1.0, min(FLOW_INFLIGHT_WAIT_S, LATE_RESULT_WAIT_S - (time.monotonic() - pend_ts)))
         while time.monotonic() < deadline:
             await asyncio.sleep(1.0)
-            cached = _late_get(prompt_norm)
+            cached = _late_take(late_key)
             if cached:
                 cached["warnings"] = warnings
                 return cached
@@ -3431,6 +3618,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
             detail="generation still running; retry the same prompt to pick up the result.",
         )
 
+    await _settle_previous(acct)
     _jstep("page", "آماده‌سازی صفحهٔ Google Flow")
     await _ensure_project_page(acct, page)
     # خطای قدیمیِ UI (از تلاش قبلی) روی صفحه مانده؟ چتِ خراب‌شده را با ریلود تازه کن تا پرامپتِ جدید
@@ -3471,10 +3659,15 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
     trk: Optional[tuple[str, Any]] = None
     try:
         tracker.err_baseline = (await _ui_error_probe(page))[0]
-        tracker.start_dom_watch(page, set(await _dom_image_urls(page)))
+        tracker.acct = acct
+        if len(acct.known_urls) > 3000:
+            acct.known_urls.clear()
+        acct.known_urls |= await _stable_dom_baseline(page)
+        tracker.start_dom_watch(page, acct.known_urls)
         tracker.submit_t0 = time.time()
         _jstep("submit", "وارد کردن پرامپت و ارسال به Flow")
         await _submit_prompt(page, prompt, acct.id)
+        tracker.mark_submitted()
         _jstep("model", "منتظر ساخت عکس توسط مدل")
         done, _pending = await asyncio.wait(
             {fut, tracker.fut}, timeout=UI_GEN_TIMEOUT_MS / 1000, return_when=asyncio.FIRST_COMPLETED
@@ -3503,7 +3696,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
                 "prompt_field": _PROMPT_FIELD_SEEN.get(acct.id),
                 "recent_logs": _recent_logs(15),
             }
-        _watch_late_generation(acct, page, fut, prompt_norm, _on_response, tracker)
+        _watch_late_generation(acct, page, fut, late_key, _on_response, tracker)
         raise HTTPException(
             status_code=504,
             detail=(
@@ -3539,6 +3732,7 @@ async def _run_pipeline(acct: Account, req: GenerateRequest) -> dict[str, Any]:
             }
             raise payload
         urls: list[str] = payload
+        acct.known_urls.update(urls)
         log.info("[%s] [GEN-UI] %d عکس از iFxMud: %s", acct.id, len(urls), urls[0][:80])
         await _save_live_cookies(acct)
         out = {"status": "success", "image_url": urls[0], "image_urls": urls, "source": "agent"}
@@ -3950,7 +4144,17 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
         praw = await _batch_fetch(acct, page, POLL_RPC_ID, [[gen_id], None, None, [1]], pid, 30_000,
                                   "edit-poll", source_path=src_path)
         _jdetail(f"بررسی شمارهٔ {polls}")
-        urls = _extract_image_urls(praw, tuple(ref_ids))
+        # فقط عکسِ خودِ همین ادیت (gen_id)؛ تا وقتی «در حال ساخت» است، آدرس‌های پاسخ مالِ عکسِ ورودی‌اند نه نتیجه
+        _own = None
+        with suppress(Exception):
+            _own = next((it for it in _gen_items(_parse_batch_rpc(praw, POLL_RPC_ID)) if it[0] == gen_id), None)
+        if _own is None:
+            urls = _extract_image_urls(praw, tuple(ref_ids))
+        elif _item_status(_own) not in _RUNNING_STATUSES:
+            _u = _item_image_url(_own)
+            urls = [_u] if _u else _extract_image_urls(json.dumps(_own), tuple(ref_ids))
+        else:
+            urls = []
         if urls:
             break
         if QUOTA_RE.search(praw):
@@ -5265,7 +5469,9 @@ async def _proxy_images(res: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     for u in urls:
         try:
-            data, ctype = await _fetch_image_bytes(acct, u)
+            data, ctype = _FETCHED.pop(u, None) or await _fetch_image_bytes(acct, u)
+            if FRESH_CHECK_ON:
+                _seen_add(await asyncio.to_thread(_img_fp, data))
             _img_cache_gc()
             iid = secrets.token_hex(16)
             _IMG_CACHE[iid] = (time.monotonic(), data, ctype)
@@ -5375,21 +5581,21 @@ async def generate_image(req: GenerateRequest) -> dict[str, Any]:
     اکانت بعدیِ فعال به‌صورت Round-Robin انتخاب می‌شود. اگر سهمیه‌اش تمام شده باشد یا
     نشستش باطل باشد، موقتاً غیرفعال می‌شود و همان درخواست فوراً روی اکانت بعدی اجرا می‌شود.
     """
-    pn = " ".join((req.prompt or "").split())
-    hit = _late_get(pn)
+    pn = _late_key(req)
+    hit = _late_take(pn)
     if hit:
-        return await _proxy_images(dict(hit))
+        return await _proxy_images(hit)
     if pn in _INFLIGHT_GENS:
         # همین پرامپت همین الان در حال تولید است (تکرارِ ربات بعد از ۵۰۴) → منتظر نتیجه بمان
         deadline = time.monotonic() + FLOW_INFLIGHT_WAIT_S
         while pn in _INFLIGHT_GENS and time.monotonic() < deadline:
             await asyncio.sleep(1.0)
-            hit = _late_get(pn)
+            hit = _late_take(pn)
             if hit:
-                return await _proxy_images(dict(hit))
-        hit = _late_get(pn)
+                return await _proxy_images(hit)
+        hit = _late_take(pn)
         if hit:
-            return await _proxy_images(dict(hit))
+            return await _proxy_images(hit)
         if pn in _INFLIGHT_GENS:
             raise HTTPException(
                 status_code=504,
