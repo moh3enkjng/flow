@@ -1031,6 +1031,8 @@ class Account:
     dead_strikes: int = 0                      # دفعاتِ پشت‌سرهمِ ریدایرکت به صفحهٔ ورود
     known_urls: set = field(default_factory=set)   # آدرسِ همهٔ عکس‌هایی که قبلاً روی صفحه/پاسخ‌های این اکانت دیده شده‌اند
     late_task: "asyncio.Task[None] | None" = None   # ساختِ قبلیِ همین اکانت که تایم‌اوت خورده و هنوز در پس‌زمینه است
+    crashed: bool = False                      # رندررِ صفحه کرش کرده (is_closed در این حالت False می‌ماند)
+    needs_full_reload: bool = False            # بعد از ناوبریِ بدون عکس/فونت، قبل از تولید ریلود کامل
     needs_cookies: bool = False                # کوکی منقضی شده؛ منتظر کوکی جدید
     cookies_expired_at: float = 0.0
     pending: int = 0                           # درخواست‌هایی که به این اکانت اختصاص یافته‌اند و هنوز تمام نشده‌اند
@@ -1419,6 +1421,9 @@ async def _simulate_human_activity(page: Page) -> None:
 # Cookie watcher — ذخیرهٔ فوری هر Set-Cookie گوگل (debounce)
 # ---------------------------------------------------------------------------
 
+_COOKIE_WATCH_HOSTS = ("flow.google.com", "aisandbox-pa.googleapis.com", "accounts.google.com")
+
+
 def _attach_cookie_watcher(acct: Account) -> None:
     """
     روی responseهای صفحه listener می‌گذارد: هر پاسخی که از دامنه‌های گوگل Set-Cookie
@@ -1439,7 +1444,9 @@ def _attach_cookie_watcher(acct: Account) -> None:
             if "google" not in url:
                 return
             if resp.status in (401, 403):
-                log.warning("[%s] [COOKIE-WATCH] HTTP %d از %s", acct.id, resp.status, resp.url[:120])
+                parts = urllib.parse.urlsplit(url)
+                if "/recaptcha/enterprise/pat" not in parts.path and parts.hostname in _COOKIE_WATCH_HOSTS:
+                    log.warning("[%s] [COOKIE-WATCH] HTTP %d از %s", acct.id, resp.status, resp.url[:120])
                 return
             task = acct._cookie_sync_task
             if task is not None and not task.done():
@@ -1483,29 +1490,42 @@ async def _rotate_google_cookies(acct: Account) -> bool:
     می‌دهد و باطل‌کردنِ کوکی‌های صادرشده ریشهٔ «منقضی‌شدن بعد از چند عکس» است.
     باید داخل acct.lock صدا زده شود. True = چرخش موفق.
     """
-    page = acct.page
-    if page is None or page.is_closed():
+    if acct.page is None:
         return False
+    if acct.page.is_closed() and not acct.crashed:
+        return False
+
+    async def _op() -> bool:
+        async with _light_resources(acct):
+            return await _rotate_once(acct)
+
     try:
-        await page.goto(ROTATE_COOKIES_URL, wait_until="domcontentloaded", timeout=30_000)
-        await asyncio.sleep(random.uniform(0.8, 2.0))
-        if "accounts.google.com/signin" in (page.url or "").lower():
-            log.warning("[%s] [ROTATE-COOKIE] به صفحهٔ ورود redirect شد — نشست مرده است.", acct.id)
-            return False
-        await page.goto(_project_url(acct), wait_until="domcontentloaded", timeout=60_000)
-        await asyncio.sleep(random.uniform(1.0, 2.5))
-        if not _session_ok(page.url):
-            log.warning("[%s] [ROTATE-COOKIE] بعد از چرخش نشست معتبر نیست: %s", acct.id, page.url)
-            return False
-        await _save_live_cookies(acct)
-        # توکن‌های bootstrap (at/bl/sid) بعد از چرخش کوکی تازه شوند
-        with suppress(Exception):
-            await _refresh_boot_tokens(acct)
-        log.info("[%s] [ROTATE-COOKIE] ✅ کوکی‌های گوگل چرخانده و ذخیره شدند.", acct.id)
-        return True
+        return await _with_page_recovery(acct, "[ROTATE-COOKIE]", _op)
+    except _AccountUnavailable:
+        raise
     except Exception as exc:
         log.warning("[%s] [ROTATE-COOKIE] ناموفق: %s", acct.id, exc)
         return False
+
+
+async def _rotate_once(acct: Account) -> bool:
+    page = acct.page
+    await page.goto(ROTATE_COOKIES_URL, wait_until="domcontentloaded", timeout=30_000)
+    await asyncio.sleep(random.uniform(0.8, 2.0))
+    if "accounts.google.com/signin" in (page.url or "").lower():
+        log.warning("[%s] [ROTATE-COOKIE] به صفحهٔ ورود redirect شد — نشست مرده است.", acct.id)
+        return False
+    await page.goto(_project_url(acct), wait_until="domcontentloaded", timeout=60_000)
+    await asyncio.sleep(random.uniform(1.0, 2.5))
+    if not _session_ok(page.url):
+        log.warning("[%s] [ROTATE-COOKIE] بعد از چرخش نشست معتبر نیست: %s", acct.id, page.url)
+        return False
+    await _save_live_cookies(acct)
+    # توکن‌های bootstrap (at/bl/sid) بعد از چرخش کوکی تازه شوند
+    with suppress(Exception):
+        await _refresh_boot_tokens(acct)
+    log.info("[%s] [ROTATE-COOKIE] ✅ کوکی‌های گوگل چرخانده و ذخیره شدند.", acct.id)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1868,18 +1888,18 @@ async def _teardown_account(acct: Account) -> None:
     acct.context = None
 
 
-async def _init_account(acct: Account, browser: Browser) -> None:
-    """context + کوکی + page + باز کردن نشست. داخل acct.lock یا قبل از شروع تسک‌ها."""
-    cookies_raw = _load_account_cookies(acct.spec, acct.id)
-    acct.fingerprint = _load_fingerprint(acct)
-    acct.context = await _new_context(browser, acct.fingerprint)
-    ok, _fail = await inject_cookies(acct.context, cookies_raw, acct.id)
-    if ok == 0:
-        raise _AuthError("هیچ کوکی‌ای با موفقیت تزریق نشد.")
-    acct.needs_cookies = False   # کوکیِ تازه پذیرفته شد؛ اگر باز هم مرده باشد دوباره اعلام می‌شود
+async def _new_account_page(acct: Account) -> None:
+    """page تازه روی context فعلی + listenerها + stealth."""
+    page = await acct.context.new_page()
+    acct.page = page
+    acct.crashed = False
+    acct.needs_full_reload = False
 
-    acct.project_id = _resolve_initial_project(acct)
-    acct.page = await acct.context.new_page()
+    def _mark_crashed(*_: Any) -> None:
+        if acct.page is page:
+            acct.crashed = True
+
+    page.on("crash", _mark_crashed)
     _attach_debug_listeners(acct)
     _attach_cookie_watcher(acct)
     if not STEALTH_ON:
@@ -1895,6 +1915,118 @@ async def _init_account(acct: Account, browser: Browser) -> None:
             _stealth_js_for(str(acct.fingerprint.get("ua", _DEFAULT_UA)),
                             [str(acct.fingerprint.get("locale", "en-US")), "en"])
         )
+
+
+_BROWSER_LOCK = asyncio.Lock()   # دو اکانت هم‌زمان مرورگر را دوباره لانچ نکنند
+_SUBMITTED: set[str] = set()     # درخواستِ تولید ارسال شده → بعد از کرش دوباره ارسال نشود (سهمیه)
+
+
+def _is_crash(exc: BaseException, acct: Account) -> bool:
+    if acct.crashed:
+        return True
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).lower()
+        if (type(cur).__name__ == "TargetClosedError" or "page crashed" in msg
+                or "target crashed" in msg or "has been closed" in msg):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+async def _recover_account_page(acct: Account) -> bool:
+    """صفحهٔ مرده را می‌بندد و page تازه می‌سازد؛ اگر context/browser هم مرده بود، اکانت را از نو راه می‌اندازد.
+    داخل acct.lock صدا زده شود."""
+    log.warning("[%s] [RECOVER] صفحه کرش کرده/بسته شده؛ ساخت page تازه...", acct.id)
+    for task in (acct.late_task, acct._cookie_sync_task):
+        if task is not None and not task.done():
+            task.cancel()
+    acct.late_task = acct._cookie_sync_task = None
+    old, acct.page = acct.page, None
+    if old is not None:
+        try:
+            await asyncio.wait_for(old.close(), timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[%s] [RECOVER] بستن صفحهٔ مرده ناموفق: %s", acct.id, exc)
+    try:
+        if acct.context is None:
+            raise RuntimeError("context موجود نیست")
+        await asyncio.wait_for(_new_account_page(acct), timeout=30)
+        log.info("[%s] [RECOVER] ✅ ریکاوری موفق (new_page).", acct.id)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[%s] [RECOVER] new_page ناموفق (%s)؛ راه‌اندازی مجدد اکانت", acct.id, str(exc)[:160])
+    try:
+        async with _BROWSER_LOCK:
+            if state.browser is None or not state.browser.is_connected():
+                state.browser = await _launch_browser()
+        await _teardown_account(acct)
+        await _init_account(acct, state.browser)
+        log.info("[%s] [RECOVER] ✅ ریکاوری موفق (context تازه).", acct.id)
+        return True
+    except _AccountUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.error("[%s] [RECOVER] ناموفق: %s", acct.id, str(exc)[:200])
+        return False
+
+
+async def _with_page_recovery(acct: Account, what: str, op: Any) -> Any:
+    """op را اجرا می‌کند؛ با کرش صفحه، ریکاوری و فقط یک بار تکرار روی page تازه."""
+    try:
+        result = await op()
+        if not acct.crashed:
+            return result
+        cause: Exception = RuntimeError("Page crashed")
+    except Exception as exc:
+        if not _is_crash(exc, acct):
+            raise
+        cause = exc
+    log.warning("[%s] %s Page crashed: %s", acct.id, what, str(cause)[:160])
+    if not await _recover_account_page(acct):
+        raise _AccountDown(f"{what} page recovery failed: {cause}") from cause
+    result = await op()
+    log.info("[%s] %s ✅ بعد از ریکاوری موفق شد.", acct.id, what)
+    return result
+
+
+@asynccontextmanager
+async def _light_resources(acct: Account) -> AsyncIterator[None]:
+    """برای ناوبریِ پس‌زمینه: image/media/font بارگذاری نمی‌شود."""
+    page = acct.page
+    if page is None or (acct.late_task is not None and not acct.late_task.done()):
+        yield   # تولیدِ دیرهنگام هنوز عکس را از DOM می‌خواند
+        return
+
+    async def _block(route: Any) -> None:
+        if route.request.resource_type in ("image", "media", "font"):
+            await route.abort()
+        else:
+            await route.continue_()
+
+    await page.route("**/*", _block)
+    acct.needs_full_reload = True
+    try:
+        yield
+    finally:
+        with suppress(Exception):
+            await page.unroute("**/*", _block)
+
+
+async def _init_account(acct: Account, browser: Browser) -> None:
+    """context + کوکی + page + باز کردن نشست. داخل acct.lock یا قبل از شروع تسک‌ها."""
+    cookies_raw = _load_account_cookies(acct.spec, acct.id)
+    acct.fingerprint = _load_fingerprint(acct)
+    acct.context = await _new_context(browser, acct.fingerprint)
+    ok, _fail = await inject_cookies(acct.context, cookies_raw, acct.id)
+    if ok == 0:
+        raise _AuthError("هیچ کوکی‌ای با موفقیت تزریق نشد.")
+    acct.needs_cookies = False   # کوکیِ تازه پذیرفته شد؛ اگر باز هم مرده باشد دوباره اعلام می‌شود
+
+    acct.project_id = _resolve_initial_project(acct)
+    await _new_account_page(acct)
     log.info("[%s] باز کردن صفحه: %s", acct.id, _project_url(acct))
     await _open_session(acct)
     with suppress(Exception):
@@ -1940,6 +2072,9 @@ async def _startup_account(acct: Account, browser: Browser) -> None:
 
 
 async def _keepalive_once(acct: Account) -> None:
+    if acct.crashed and acct.context is not None:
+        if not await _recover_account_page(acct):
+            raise _AccountDown("ریکاوری صفحهٔ کرش‌شده ناموفق بود.")
     if acct.context is None or acct.page is None or acct.page.is_closed():
         if state.browser is None:
             raise _AccountDown("browser موجود نیست.")
@@ -1956,7 +2091,11 @@ async def _keepalive_once(acct: Account) -> None:
             return
         # چرخش نشد → همان مسیر ریلود کلاسیک
     log.info("[%s] [KEEPALIVE] ریلود نشست برای تمدید کوکی‌ها...", acct.id)
-    await _open_session(acct)                        # goto + چک نشست + bootstrap + ذخیره‌ی کوکی
+    async def _reload() -> None:
+        async with _light_resources(acct):
+            await _open_session(acct)
+
+    await _with_page_recovery(acct, "[KEEPALIVE]", _reload)   # goto + چک نشست + bootstrap + ذخیره‌ی کوکی
     if acct.disabled_reason in ("auth", "page", "init"):
         acct.enable()                                # نشست سالم است؛ سهمیه فقط با گذر زمان آزاد می‌شود
 
@@ -2286,6 +2425,7 @@ async def _run_pipeline_rpc(acct: Account, req: GenerateRequest) -> dict[str, An
 
     # ── 6. batchexecute RPC داخل مرورگر ──────────────────────────────
     fetch_js = _build_rpc_payload_js(pid, prompt, seed, aspect_val, token, boot)
+    _SUBMITTED.add(acct.id)
 
     try:
         raw_text = await asyncio.wait_for(
@@ -2429,12 +2569,13 @@ def _is_gen_response(resp: PlaywrightResponse, prompt_norm: str) -> bool:
 async def _ensure_project_page(acct: Account, page: Page) -> None:
     """Reuse the live authenticated page if it's on this project; otherwise navigate."""
     pid = acct.project_id
-    if pid and pid in page.url and _session_ok(page.url):
+    if pid and pid in page.url and _session_ok(page.url) and not acct.needs_full_reload:
         return
     try:
         await _goto_settled(page, _project_url(acct))
     except PlaywrightError as exc:
         raise _AccountDown(f"navigation failed: {exc}") from exc
+    acct.needs_full_reload = False
     if pid:
         await page.wait_for_timeout(PROJECT_SETTLE_MS)
     if not _session_ok(page.url):
@@ -2451,7 +2592,16 @@ _PROMPT_SPECIFIC_SELECTORS = (
     _PLACEHOLDER_CSS,
     '[data-placeholder*="What do you want to create" i]',
     '[aria-placeholder*="What do you want to create" i]',
+    ", ".join(
+        f'{tag}[{attr}*="{hint}" i]'
+        for hint in ("What do you want to create", "Describe", "Prompt")
+        for tag in ("textarea", '[contenteditable="true"]', '[role="textbox"]')
+        for attr in ("placeholder", "aria-label", "aria-placeholder", "data-placeholder")
+    ),
 )
+_PROMPT_HINT_RE = re.compile(r"what do you want to create|describe|prompt", re.IGNORECASE)
+_NEARBY_TEXT_JS = """e => { let n = e; for (let i = 0; i < 2 && n.parentElement && n.parentElement !== document.body; i++)
+  n = n.parentElement; return (n.innerText || '').slice(0, 300); }"""
 _PROMPT_GENERIC_SELECTOR = (
     'textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"]'
 )
@@ -2473,7 +2623,7 @@ async def _find_prompt_field(page: Page):
         if await loc.count():
             return loc.last
     loc = page.locator(f"{_PROMPT_GENERIC_SELECTOR} >> visible=true")
-    best, best_y = None, -1.0
+    best, best_key = None, (False, -1.0)
     for i in range(min(await loc.count(), 30)):
         el = loc.nth(i)
         try:
@@ -2483,8 +2633,11 @@ async def _find_prompt_field(page: Page):
             continue
         if not bb or bb["y"] < _PROMPT_MIN_Y or "title" in label or "rename" in label:
             continue
-        if bb["y"] > best_y:
-            best, best_y = el, bb["y"]
+        hinted = False
+        with suppress(PlaywrightError):
+            hinted = bool(_PROMPT_HINT_RE.search(str(await el.evaluate(_NEARBY_TEXT_JS))))
+        if (hinted, bb["y"]) > best_key:
+            best, best_key = el, (hinted, bb["y"])
     return best
 
 
@@ -2514,6 +2667,7 @@ _COUNT_IN_TEXT_RE = re.compile(r"\b(?:x\s?([1-4])|([1-4])\s?x)\b", re.IGNORECASE
 
 
 _BTN_DUMP_SENT: set[str] = set()
+_COUNT_PILL_RE = re.compile(r"^\s*x([1-4])\s*$|Nano\s*Banana[\s\S]*x([1-4])(?!\d)", re.IGNORECASE)
 
 
 async def _read_count_pill(page: Page) -> tuple[Optional[Any], Optional[int]]:
@@ -2528,6 +2682,19 @@ async def _read_count_pill(page: Page) -> tuple[Optional[Any], Optional[int]]:
             m = _COUNT_IN_TEXT_RE.search(await el.inner_text(timeout=1_500))
             if m:
                 return el, int(m.group(1) or m.group(2))
+    # UI جدید: کنترل ترکیبی (مدل + نسبت + xN) داخل کانتینر پرامپت، گاهی span
+    with suppress(PlaywrightError):
+        box = await _find_prompt_field(page)
+        for _ in range(5 if box is not None else 0):
+            box = box.locator("xpath=..")
+            items = box.locator("button, [role=button], span").filter(has_text=_COUNT_PILL_RE)
+            for i in range(await items.count() - 1, -1, -1):
+                el = items.nth(i)
+                if not await el.is_visible():
+                    continue
+                m = _COUNT_PILL_RE.search(await el.inner_text(timeout=1_500))
+                if m:
+                    return el, int(m.group(1) or m.group(2))
     return None, None
 
 
@@ -2874,6 +3041,7 @@ async def _submit_prompt(page: Page, prompt: str, acct_id: str = "") -> None:
         page.locator(SUBMIT_SELECTOR) if SUBMIT_SELECTOR
         else page.get_by_role("button", name=_SUBMIT_NAME_RE)
     ).last
+    _SUBMITTED.add(acct_id)
     try:
         await btn.click(timeout=UI_SUBMIT_TIMEOUT_MS)
     except PlaywrightTimeout:
@@ -4114,6 +4282,7 @@ async def _run_edit_editor(acct: Account, req: EditRequest) -> dict[str, Any]:
 
     inner = _build_editor_inner(pid, wf_id, prompt, seed, aspect_val, token, ref_ids[0], ref_ids[1:])
     _jstep("submit", "ثبت درخواست ادیت در Flow")
+    _SUBMITTED.add(acct.id)
     raw = await _batch_fetch(acct, page, EDIT_RPC_ID, inner, pid, GENERATE_TIMEOUT_MS, "edit",
                              source_path=src_path, headers=_EDIT_HEADERS)
     log.info("[%s] [EDIT] %s پاسخ دریافت شد (len=%d)", acct.id, EDIT_RPC_ID, len(raw))
@@ -4244,6 +4413,7 @@ async def _run_edit_pipeline(acct: Account, req: EditRequest) -> dict[str, Any]:
         pid, prompt, seed, req.aspect_ratio, req.count, req.thinking_level, token, ref_ids
     )
     _jstep("model", "ثبت درخواست و منتظر ادیت توسط مدل")
+    _SUBMITTED.add(acct.id)
     raw_text = await _batch_fetch(acct, page, RPC_ID, inner, pid, GENERATE_TIMEOUT_MS, "edit")
     log.info("[%s] [EDIT] پاسخ batchexecute دریافت شد (len=%d)", acct.id, len(raw_text))
     log.debug("[%s] [EDIT-RAW] %.300s", acct.id, raw_text)
@@ -4294,6 +4464,11 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
     if acct.lock.locked():
         _jdetail("اکانت مشغول کارِ قبلیه؛ منتظر نوبت")
     async with acct.lock:
+        if acct.context is not None and (acct.crashed or acct.page is None or acct.page.is_closed()):
+            await _recover_account_page(acct)
+            if acct.page is not None and not acct.crashed:
+                with suppress(PlaywrightError):
+                    await _goto_settled(acct.page, _project_url(acct))
         page = acct.page
         if page is None or page.is_closed():
             raise _AccountDown("صفحه‌ی مرورگر آماده نیست.")
@@ -4314,10 +4489,26 @@ async def _generate_on(acct: Account, req: Any, pipeline: Any = _run_pipeline) -
 
         bugged_retried = False
         auth_retried = False
+        crash_retried = False
         while True:
             _jstep("session", "آماده‌سازی اکانت و شروع کار")
             try:
-                result = await pipeline(acct, req)
+                _SUBMITTED.discard(acct.id)
+                try:
+                    result = await pipeline(acct, req)
+                except Exception as exc:
+                    if not _is_crash(exc, acct):
+                        raise
+                    log.warning("[%s] [GEN] Page crashed: %s", acct.id, str(exc)[:160])
+                    recovered = await _recover_account_page(acct)
+                    if acct.id in _SUBMITTED:   # ارسال شده: نه تکرار، نه failover (سهمیه دوبار نسوزد)
+                        raise HTTPException(status_code=502, detail="page crashed after submit; not resubmitted.") from exc
+                    if not recovered or crash_retried:
+                        raise _AccountDown(f"page crashed during generation: {str(exc)[:200]}") from exc
+                    crash_retried = True
+                    with suppress(PlaywrightError):
+                        await _goto_settled(acct.page, _project_url(acct))
+                    continue
             except _BuggedProject as bug:
                 log.warning("[%s] [GEN] پاسخ کوتاه (%s) — پروژه باگ‌خورده", acct.id, bug)
                 if bugged_retried:
@@ -5159,6 +5350,35 @@ _PW: Any | None = None
 _ARCHIVE_BOT: Any | None = None
 
 
+async def _launch_browser() -> Any:
+    return await _launch_chromium(
+        _PW,
+        headless=True,
+        **({"channel": "chromium"} if NEW_HEADLESS else {}),
+        args=[
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+            "--disable-infobars",
+            "--disable-extensions",
+            "--disable-plugins-discovery",
+            "--disable-default-apps",
+            "--disable-background-networking",
+            "--renderer-process-limit=2",
+            "--js-flags=--max-old-space-size=256",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--password-store=basic",
+            "--use-mock-keychain",
+            # جلوگیری از جهش رم ناشی از رندرینگ گرافیکی (OOM kill)
+            "--disable-gpu",
+            *(["--enable-unsafe-swiftshader"] if SW_RASTER_ON else ["--disable-software-rasterizer"]),
+            "--mute-audio",
+        ],
+    )
+
+
 async def _boot_task() -> None:
     """راه‌اندازی سنگین سرویس؛ lifespan منتظر این مراحل نمی‌ماند."""
     global _BOOT_STATE, _PW, _ARCHIVE_BOT
@@ -5183,29 +5403,7 @@ async def _boot_task() -> None:
 
         log.info("⚙️  sw_raster=%s stealth=%s new_headless=%s gen_mode=%s", SW_RASTER_ON, STEALTH_ON, NEW_HEADLESS, GEN_MODE)
         _PW = await async_playwright().start()
-        state.browser = await _launch_chromium(
-            _PW,
-            headless=True,
-            **({"channel": "chromium"} if NEW_HEADLESS else {}),
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-infobars",
-                "--disable-extensions",
-                "--disable-plugins-discovery",
-                "--disable-default-apps",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--password-store=basic",
-                "--use-mock-keychain",
-                # جلوگیری از جهش رم ناشی از رندرینگ گرافیکی (OOM kill)
-                "--disable-gpu",
-                *(["--enable-unsafe-swiftshader"] if SW_RASTER_ON else ["--disable-software-rasterizer"]),
-                "--mute-audio",
-            ],
-        )
+        state.browser = await _launch_browser()
         await asyncio.gather(
             *(_startup_account(a, state.browser) for a in state.accounts)
         )
